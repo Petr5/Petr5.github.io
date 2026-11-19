@@ -18,16 +18,46 @@ const App: React.FC = () => {
         textColor,
         showBackButton,
         openTelegramLink,
-        user // Добавлен user для получения данных профиля
+        user,
+        initData,
     } = useTelegram();
 
     const [roomId, setRoomId] = useState<string | null>(null);
     const [showMyGames, setShowMyGames] = useState<boolean>(false);
+    const [internalStars, setInternalStars] = useState<number | null>(null);
 
     useEffect(() => {
         init();
         expand(); // Expand the app to full screen on load
     }, [init, expand]);
+
+    useEffect(() => {
+        if (!user?.id || roomId || showMyGames) return;
+
+        let apiBase = (import.meta as any).env?.VITE_API_BASE?.trim();
+        if (!apiBase && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+            apiBase = 'http://localhost:3000';
+        }
+        if (!apiBase) return;
+
+        const controller = new AbortController();
+        fetch(`${apiBase.replace(/\/$/, '')}/api/balance`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ userId: String(user.id), initData }),
+            signal: controller.signal,
+        })
+            .then(async (response) => {
+                if (!response.ok) throw new Error(`Balance request failed: ${response.status}`);
+                const data: { balance: number } = await response.json();
+                setInternalStars(data.balance);
+            })
+            .catch((error) => {
+                if (error.name !== 'AbortError') console.error('Не удалось загрузить баланс:', error);
+            });
+
+        return () => controller.abort();
+    }, [user?.id, initData, roomId, showMyGames]);
 
     // Обработка настройки UI, специфичного для приложения Telegram
     useEffect(() => {
@@ -132,6 +162,15 @@ const App: React.FC = () => {
             )}
 
             <h1 className="text-2xl font-bold text-center text-gray-800 mb-4 mt-20">Добро пожаловать шахматы в Телеграмм</h1> {/* Увеличен mt-20 для отступа от иконки */}
+
+            {user && (
+                <div className="mb-4 flex w-full max-w-sm items-center justify-between border border-emerald-200 bg-white px-4 py-3 shadow-sm">
+                    <span className="text-sm font-medium text-gray-600">Внутренние звёзды</span>
+                    <span className="text-lg font-bold text-emerald-800">
+                        {internalStars === null ? '…' : internalStars}
+                    </span>
+                </div>
+            )}
 
             {/* Контейнер для кнопок: занимает всю доступную высоту и распределяет кнопки равномерно */}
             <div className="flex flex-col w-full flex-grow justify-between items-center">
