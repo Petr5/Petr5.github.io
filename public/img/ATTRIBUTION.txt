@@ -1,0 +1,8 @@
+Chess piece images
+
+The piece design is the Cburnett set embedded in Lichess Chessground's
+chessground.cburnett.css. The SVG images were converted to transparent 180x180
+PNG files for this project.
+
+Source: https://github.com/lichess-org/chessground/blob/master/assets/chessground.cburnett.css
+Project license: GPL-3.0-or-later (see LICENSE-GPL-3.0.txt)

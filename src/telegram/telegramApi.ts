@@ -288,7 +288,7 @@ export class TelegramApi {
    */
   public isTelegramApp(): boolean {
     try {
-      return WebApp.isVersionAtLeast('6.0');
+      return Boolean(WebApp.initData);
     } catch (error) {
       console.error('Ошибка проверки Telegram App:', error);
       return false;

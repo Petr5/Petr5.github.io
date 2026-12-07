@@ -184,9 +184,8 @@ function bindBoardEvents() {
 function renderCell(piece: string | null, color: "white" | "black" | null) {
   if (!piece || !color) return "";
 
-  const imgSrc = `/img/${piece}-${color}.webp`;
   return `<img
-    src="${imgSrc}"
+    src="/img/${piece}-${color}.png"
     alt="${color} ${piece}"
     class="w-[50px] h-[50px] object-contain cursor-pointer select-none piece"
     data-piece="${piece}"

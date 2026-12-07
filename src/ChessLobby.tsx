@@ -387,6 +387,18 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
 
   // Инициализация Telegram API
   const telegram = useTelegram();
+  const {
+    isInitialized,
+    isTelegramApp,
+    backgroundColor,
+    textColor,
+    setBackgroundColor,
+    setTextColor,
+    expand,
+    hideMainButton,
+    showBackButton,
+    hideBackButton,
+  } = telegram;
 
   const refreshInternalBalance = useCallback(async () => {
     const userId = telegram.user?.id;
@@ -432,33 +444,43 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
 
   // Настройка Telegram приложения
   useEffect(() => {
-    if (telegram.isInitialized && telegram.isTelegramApp) {
+    if (isInitialized && isTelegramApp) {
       // Устанавливаем цвета в соответствии с темой Telegram
-      telegram.setBackgroundColor(telegram.backgroundColor);
-      telegram.setTextColor(telegram.textColor);
+      setBackgroundColor(backgroundColor);
+      setTextColor(textColor);
 
-      telegram.expand();
+      expand();
       
       // // Показываем главную кнопку для новой игры
       // telegram.showMainButton('Новая игра', () => {
       //   window.location.reload();
       // });
-      telegram.hideMainButton();
+      hideMainButton();
       
       // Показываем кнопку "Назад"
-      telegram.showBackButton(() => {
-        onBackToMain();
-      });
+      showBackButton(onBackToMain);
       
       console.log('Telegram Web App настроен');
     }
 
     return () => {
-      if (telegram.isTelegramApp) {
-        telegram.hideBackButton(); // Скрываем кнопку "Назад" и удаляем ее обработчик
+      if (isTelegramApp) {
+        hideBackButton(); // Скрываем кнопку "Назад" и удаляем ее обработчик
       }
     };
-  }, [telegram, onBackToMain]);
+  }, [
+    isInitialized,
+    isTelegramApp,
+    backgroundColor,
+    textColor,
+    setBackgroundColor,
+    setTextColor,
+    expand,
+    hideMainButton,
+    showBackButton,
+    hideBackButton,
+    onBackToMain,
+  ]);
 
   // Восстановление состояния партии по истории событий
   const restoreGameState = useCallback(async (roomId: string) => {
@@ -1223,18 +1245,14 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     const isDark = (row + col) % 2 === 1;
     const possibleMove = possibleMoves.find(move => move.row === row && move.col === col);
     // Определяем буквенные и числовые обозначения
-    const files = selfColor === 'white'
-      ? ['A','B','C','D','E','F','G','H']
-      : ['H','G','F','E','D','C','B','A'];
-    const ranks = selfColor === 'white'
-      ? ['8','7','6','5','4','3','2','1']
-      : ['1','2','3','4','5','6','7','8'];
+    const files = ['A','B','C','D','E','F','G','H'];
+    const ranks = ['8','7','6','5','4','3','2','1'];
 
     return (
       <div
         key={`${row}-${col}`}
         className={`relative flex items-center justify-center w-full aspect-square ${
-          isDark ? 'bg-black' : 'bg-white'
+          isDark ? 'bg-[#769656]' : 'bg-[#EEEED2]'
         } touch-none`}
         data-row={row}
         data-col={col}
@@ -1269,7 +1287,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         )}
         {piece.piece && (
           <img
-            src={`/img/${piece.piece}-${piece.color}.webp`}
+            src={`/img/${piece.piece}-${piece.color}.png`}
             alt={`${piece.color} ${piece.piece}`}
             className="w-[80%] h-[80%] object-contain cursor-pointer select-none piece"
             onMouseDown={(e) => handleMouseDown(e, row, col)}
@@ -1299,6 +1317,18 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   return (
     <div className="flex flex-col justify-center items-center min-h-screen w-screen bg-gray-200 overflow-hidden">
       <div className="w-full max-w-[800px] p-3 text-center">
+        {!isTelegramApp && (
+          <div className="mb-2 flex justify-start">
+            <button
+              type="button"
+              aria-label="Назад"
+              onClick={onBackToMain}
+              className="rounded px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-gray-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-700"
+            >
+              ← Назад
+            </button>
+          </div>
+        )}
         {roomId && (
           <div className="mb-3 text-sm text-gray-700 break-words">
             Комната: <span className="font-mono">{roomId}</span>
@@ -1398,16 +1428,16 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           <div className="absolute inset-0 flex items-center justify-center z-50">
             <div className="bg-white rounded-lg shadow-lg p-2 flex flex-col items-center gap-2">
               <button className="p-1 hover:bg-gray-100 rounded" onClick={() => handlePromote('queen')}>
-                <img src={`/img/queen-${promotion.color}.webp`} alt="" className="w-16 h-16 object-contain" />
+                <img src={`/img/queen-${promotion.color}.png`} alt="Ферзь" className="w-16 h-16 object-contain" />
               </button>
               <button className="p-1 hover:bg-gray-100 rounded" onClick={() => handlePromote('rook')}>
-                <img src={`/img/rook-${promotion.color}.webp`} alt="" className="w-16 h-16 object-contain" />
+                <img src={`/img/rook-${promotion.color}.png`} alt="Ладья" className="w-16 h-16 object-contain" />
               </button>
               <button className="p-1 hover:bg-gray-100 rounded" onClick={() => handlePromote('bishop')}>
-                <img src={`/img/bishop-${promotion.color}.webp`} alt="" className="w-16 h-16 object-contain" />
+                <img src={`/img/bishop-${promotion.color}.png`} alt="Слон" className="w-16 h-16 object-contain" />
               </button>
               <button className="p-1 hover:bg-gray-100 rounded" onClick={() => handlePromote('knight')}>
-                <img src={`/img/knight-${promotion.color}.webp`} alt="" className="w-16 h-16 object-contain" />
+                <img src={`/img/knight-${promotion.color}.png`} alt="Конь" className="w-16 h-16 object-contain" />
               </button>
             </div>
           </div>

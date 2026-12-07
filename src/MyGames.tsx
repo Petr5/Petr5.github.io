@@ -214,7 +214,7 @@ const MyGames: React.FC<MyGamesProps> = ({ onBackToMain, onJoinGame }) => {
       <div className="flex-1 overflow-y-auto p-4">
         {games.length === 0 ? (
           <div className="text-center py-12">
-            <div className="text-gray-400 text-6xl mb-4">♟️</div>
+            <img src="/img/pawn-white.png" alt="" aria-hidden="true" className="mx-auto w-16 h-16 mb-4 object-contain" />
             <h2 className="text-xl font-bold text-gray-600 mb-2">Партий пока нет</h2>
             <p className="text-gray-500 mb-4">Создайте новую игру или присоединитесь к существующей</p>
             <button
