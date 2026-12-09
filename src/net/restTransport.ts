@@ -28,14 +28,16 @@ export class RestTransport implements Transport {
     this.polling = false;
   }
 
-  async send(message: NetMessage): Promise<void> {
+  async send(message: NetMessage): Promise<unknown> {
     if (!this.roomId) throw new Error('Not connected');
     const response = await fetch(`${this.baseUrl}/rooms/${encodeURIComponent(this.roomId)}/events`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...message, initData: this.initData }),
     });
-    if (!response.ok) throw new Error(`Room event failed: ${response.status}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || `Room event failed: ${response.status}`);
+    return data;
   }
 
   onMessage(handler: (message: NetMessage) => void): void {

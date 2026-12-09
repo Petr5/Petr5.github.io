@@ -16,7 +16,7 @@ export interface MovePayload {
 export type NetMessage = (
   | { type: 'move'; roomId: string; senderId: string; payload: MovePayload }
   | { type: 'presence'; roomId: string; senderId: string; payload: { joined: boolean; desiredColor?: PlayerColor; displayName?: string } }
-  | { type: 'match_started'; roomId: string; senderId: string; payload: { whiteTimeMs: number; blackTimeMs: number; currentTurn: PlayerColor } }
+  | { type: 'match_started'; roomId: string; senderId: string; payload: { whiteTimeMs: number; blackTimeMs: number; incrementMs: number; currentTurn: PlayerColor } }
   | { type: 'game_end'; roomId: string; senderId: string; payload: { winner: PlayerColor; reason: 'checkmate' | 'timeout'; prize: number } }
 ) & { initData?: string };
 
@@ -26,6 +26,8 @@ export interface ServerClock {
   currentTurn: PlayerColor;
   whiteTimeMs: number;
   blackTimeMs: number;
+  matchTimeMs: number;
+  incrementMs: number;
   turnStartedAt: string | null;
   serverTime: number;
   stake: number;
@@ -35,7 +37,7 @@ export interface ServerClock {
 export interface Transport {
   connect(channelName: string): void;
   disconnect(): void;
-  send(message: NetMessage): void | Promise<void>;
+  send(message: NetMessage): void | Promise<unknown>;
   onMessage(handler: (message: NetMessage) => void): void;
   onClock?(handler: (clock: ServerClock) => void): void;
 }

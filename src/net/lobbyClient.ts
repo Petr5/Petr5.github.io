@@ -16,6 +16,7 @@ export type LobbyEvents = {
   onMatchStarted?: () => void;
   onGameEnd?: (winner: PlayerColor, reason: 'checkmate' | 'timeout', prize: number) => void;
   onClock?: (clock: ServerClock) => void;
+  onSelfColor?: (color: PlayerColor) => void;
 };
 
 export class LobbyClient {
@@ -73,7 +74,12 @@ export class LobbyClient {
       senderId: this.state.self.userId,
       payload: { joined, desiredColor: this.state.selfColor, displayName: this.state.self.displayName },
     };
-    void Promise.resolve(this.transport.send(message)).catch((error) => {
+    void Promise.resolve(this.transport.send(message)).then((result) => {
+      if (!joined || typeof result !== 'object' || result === null || !('color' in result)) return;
+      if (result.color !== 'white' && result.color !== 'black') return;
+      this.state.selfColor = result.color;
+      this.events.onSelfColor?.(result.color);
+    }).catch((error) => {
       console.error('Failed to send lobby presence:', error);
     });
   }
@@ -121,8 +127,8 @@ export class LobbyClient {
     });
   }
 
-  sendMessage(message: NetMessage): Promise<void> {
-    return Promise.resolve(this.transport.send(message));
+  async sendMessage(message: NetMessage): Promise<void> {
+    await this.transport.send(message);
   }
 
   getRoomId(): string {

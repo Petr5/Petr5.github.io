@@ -20,6 +20,8 @@ function formatClock(milliseconds: number): string {
 
 // Определяем initialBoard до его использования
 const DEFAULT_MATCH_TIME_MS = 10 * 60 * 1000;
+const MATCH_TIME_OPTIONS_MINUTES = [3, 5, 10, 15];
+const INCREMENT_OPTIONS_SECONDS = [0, 1, 2, 3, 5];
 
 const initialBoard: ChessPiece[][] = [
   [
@@ -360,6 +362,10 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   const [internalStars, setInternalStars] = useState(0);
   const [paymentPending, setPaymentPending] = useState(false);
   const [stakeAmount, setStakeAmount] = useState(10);
+  const [matchTimeMs, setMatchTimeMs] = useState(DEFAULT_MATCH_TIME_MS);
+  const [incrementMs, setIncrementMs] = useState(0);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [opponentJoined, setOpponentJoined] = useState(false);
   const [matchStarted, setMatchStarted] = useState(false);
   const [serverClock, setServerClock] = useState<ServerClock | null>(null);
@@ -378,9 +384,9 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   // Сетевое взаимодействие
   // const [roomId, setRoomId] = useState<string>('');
   const [selfColor, setSelfColor] = useState<PlayerColor>('white');
+  const selfColorRef = useRef<PlayerColor>('white');
   const lobbyRef = useRef<LobbyClient | null>(null);
   const selfIdRef = useRef<string | null>(null);
-  const stakeInvoiceOpenedRef = useRef(false);
   const [inviteUrl, setInviteUrl] = useState<string>('');
   const boardContainerRef = useRef<HTMLDivElement | null>(null);
   const applyRemoteMoveRef = useRef<((payload: MovePayload) => void) | null>(null);
@@ -504,6 +510,8 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         setCurrentTurn(data.clock.currentTurn);
         setStakeAmount(data.clock.stake);
         setPrizeAmount(data.clock.prize);
+        setMatchTimeMs(data.clock.matchTimeMs);
+        setIncrementMs(data.clock.incrementMs);
       }
       // data.events: [{ message: NetMessage }]
       let curBoard: ChessPiece[][] = initialBoard.map(row => row.map(cell => ({ ...cell })));
@@ -561,6 +569,43 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     }
   }, []);
 
+  const saveTimeSettings = useCallback(async (nextMatchTimeMs: number, nextIncrementMs: number) => {
+    if (!telegram.user?.id) {
+      setSettingsError('Не удалось определить пользователя Telegram.');
+      return;
+    }
+    const apiBase = (import.meta as any).env?.VITE_API_BASE?.trim()
+      || (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' ? 'http://localhost:3000' : '');
+    if (!apiBase) {
+      setSettingsError('Не удалось определить адрес сервера настроек.');
+      return;
+    }
+
+    setSettingsSaving(true);
+    setSettingsError(null);
+    try {
+      const response = await fetch(`${apiBase.replace(/\/$/, '')}/api/matches/${encodeURIComponent(roomId)}/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: String(telegram.user.id),
+          initData: telegram.initData,
+          matchTimeMs: nextMatchTimeMs,
+          incrementMs: nextIncrementMs,
+        }),
+      });
+      const data: { matchTimeMs: number; incrementMs: number; error?: string } = await response.json();
+      if (!response.ok) throw new Error(data.error || `Settings update failed: ${response.status}`);
+      setMatchTimeMs(data.matchTimeMs);
+      setIncrementMs(data.incrementMs);
+    } catch (error) {
+      console.error('Не удалось сохранить настройки времени:', error);
+      setSettingsError('Не удалось сохранить настройки времени. Попробуйте ещё раз.');
+    } finally {
+      setSettingsSaving(false);
+    }
+  }, [roomId, telegram.initData, telegram.user?.id]);
+
   const startMatch = useCallback(async () => {
     if (!telegram.user?.id) return;
     const apiBase = (import.meta as any).env?.VITE_API_BASE?.trim()
@@ -585,6 +630,8 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         setStakeAmount(data.stake);
         setPrizeAmount(Math.round(data.stake * 1.5));
       }
+      if (typeof data.matchTimeMs === 'number') setMatchTimeMs(data.matchTimeMs);
+      if (typeof data.incrementMs === 'number') setIncrementMs(data.incrementMs);
       setMatchStarted(true);
       await refreshInternalBalance();
     } catch (error) {
@@ -676,11 +723,13 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   // Инициализация лобби/комнаты
   useEffect(() => {
     if (!telegram.isInitialized || !roomId) return;
-    stakeInvoiceOpenedRef.current = false;
     setOpponentJoined(false);
     setWinner(null);
     setMatchStarted(false);
     setServerClock(null);
+    setMatchTimeMs(DEFAULT_MATCH_TIME_MS);
+    setIncrementMs(0);
+    setSettingsError(null);
     restoreGameState(roomId);
 
     const meId = String(telegram.user?.id ?? (typeof crypto !== 'undefined' ? crypto.randomUUID() : Math.random().toString(36).slice(2)));
@@ -689,6 +738,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
 
     // Если мы зашли по приглашению (есть start_param) — будем играть чёрными, иначе белыми
     const color: PlayerColor = telegram.startParam === roomId ? 'black' : 'white';
+    selfColorRef.current = color;
     setSelfColor(color);
 
     // Создаём клиент лобби (пока транспорт локальный; заменим на WS позже)
@@ -703,9 +753,10 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
       events: {
         onOpponentJoined: () => {
           setOpponentJoined(true);
-          if (stakeInvoiceOpenedRef.current) return;
-          stakeInvoiceOpenedRef.current = true;
-          void requestStakeInvoice();
+        },
+        onSelfColor: (assignedColor) => {
+          selfColorRef.current = assignedColor;
+          setSelfColor(assignedColor);
         },
         onMove: (_opponent, payload) => {
           // Применяем ход соперника через ref, чтобы не терять актуальное состояние
@@ -716,6 +767,8 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           setClockReceivedAt(performance.now());
           setStakeAmount(clock.stake);
           setPrizeAmount(clock.prize);
+          setMatchTimeMs(clock.matchTimeMs);
+          setIncrementMs(clock.incrementMs);
           if (clock.started) {
             setMatchStarted(true);
             setCurrentTurn(clock.currentTurn);
@@ -730,7 +783,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           setEndReason(reason);
           setPrizeAmount(prize);
           void refreshInternalBalance();
-          if (winningColor === color && telegram.isTelegramApp) {
+          if (winningColor === selfColorRef.current && telegram.isTelegramApp) {
             telegram.showAlert(`Вы победили! Начислено ${prize} внутренних звёзд.`);
           }
         },
@@ -749,7 +802,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
       lobbyRef.current = null;
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [telegram.isInitialized, telegram.initData, roomId, telegram.startParam, requestStakeInvoice, restoreGameState, refreshInternalBalance, telegram.isTelegramApp, telegram.showAlert]);
+  }, [telegram.isInitialized, telegram.initData, roomId, telegram.startParam, restoreGameState, refreshInternalBalance, telegram.isTelegramApp, telegram.showAlert]);
 
   // Функция для обработки победы
   const handleWin = useCallback((_winner: 'white' | 'black') => {}, []);
@@ -1336,19 +1389,54 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
               <span className="ml-3 font-semibold">Внутренние звёзды: {internalStars}</span>
             )}
             {opponentJoined && (
-              <p className="mt-2 font-semibold text-gray-900">Опонент присоединился, внесите ставку</p>
+              <p className="mt-2 font-semibold text-gray-900">Соперник присоединился. Выберите время партии и добавку до оплаты ставки.</p>
             )}
             {paymentPending && (
               <p className="mt-2" role="status" aria-live="polite">Подтверждаем оплату в Telegram…</p>
             )}
             {opponentJoined && !matchStarted && telegram.isTelegramApp && (
-              <button
-                className="mt-2 bg-emerald-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
-                onClick={() => void requestStakeInvoice()}
-                disabled={paymentPending}
-              >
-                {paymentPending ? 'Проверяем оплату…' : internalStars >= stakeAmount ? 'Проверить ставку и начать' : `Пополнить на ${stakeAmount} звёзд`}
-              </button>
+              <div className="mt-3 flex flex-col items-center gap-3">
+                <div className="flex flex-wrap justify-center gap-3">
+                  <label className="flex items-center gap-2 text-sm font-medium text-gray-700">
+                    <span>Время партии</span>
+                    <select
+                      aria-label="Время партии"
+                      className="rounded border border-gray-300 bg-white px-2 py-1"
+                      value={matchTimeMs}
+                      disabled={settingsSaving || paymentPending}
+                      onChange={(event) => void saveTimeSettings(Number(event.target.value), incrementMs)}
+                    >
+                      {MATCH_TIME_OPTIONS_MINUTES.map((minutes) => (
+                        <option key={minutes} value={minutes * 60 * 1000}>{minutes} мин</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-2 text-sm font-medium text-gray-700">
+                    <span>Добавка за ход</span>
+                    <select
+                      aria-label="Добавка за ход"
+                      className="rounded border border-gray-300 bg-white px-2 py-1"
+                      value={incrementMs}
+                      disabled={settingsSaving || paymentPending}
+                      onChange={(event) => void saveTimeSettings(matchTimeMs, Number(event.target.value))}
+                    >
+                      {INCREMENT_OPTIONS_SECONDS.map((seconds) => (
+                        <option key={seconds} value={seconds * 1000}>+{seconds} сек</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <p className="text-xs text-gray-600">Настройки общие для обоих игроков. Соперник увидит их до оплаты.</p>
+                {settingsSaving && <p className="text-sm text-gray-600" role="status">Сохраняем настройки…</p>}
+                {settingsError && <p className="text-sm text-red-700" role="alert">{settingsError}</p>}
+                <button
+                  className="bg-emerald-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                  onClick={() => void requestStakeInvoice()}
+                  disabled={paymentPending || settingsSaving}
+                >
+                  {paymentPending ? 'Проверяем оплату…' : internalStars >= stakeAmount ? 'Оплатить ставку и начать' : `Пополнить на ${stakeAmount} звёзд`}
+                </button>
+              </div>
             )}
             {inviteUrl && (
               <div className="mt-2 flex items-center justify-center gap-2">

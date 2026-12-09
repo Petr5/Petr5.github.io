@@ -18,6 +18,9 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 const STAKE_STARS = Number(process.env.STAKE_STARS || 10);
 const MATCH_TIME_MS = Number(process.env.MATCH_TIME_MS || 10 * 60 * 1000);
+const MATCH_TIME_OPTIONS_MS = new Set([3, 5, 10, 15].map((minutes) => minutes * 60 * 1000));
+const INCREMENT_OPTIONS_MS = new Set([0, 1, 2, 3, 5].map((seconds) => seconds * 1000));
+const DEFAULT_MATCH_TIME_MS = MATCH_TIME_OPTIONS_MS.has(MATCH_TIME_MS) ? MATCH_TIME_MS : 10 * 60 * 1000;
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_WEBHOOK_SECRET = process.env.TELEGRAM_WEBHOOK_SECRET
   || (TELEGRAM_BOT_TOKEN
@@ -43,6 +46,8 @@ async function initDb() {
           started_at TIMESTAMP,
           white_time_ms INTEGER NOT NULL DEFAULT 600000,
           black_time_ms INTEGER NOT NULL DEFAULT 600000,
+          match_time_ms INTEGER NOT NULL DEFAULT ${DEFAULT_MATCH_TIME_MS},
+          increment_ms INTEGER NOT NULL DEFAULT 0,
           turn_started_at TIMESTAMP,
           position_fen TEXT
         );
@@ -52,6 +57,8 @@ async function initDb() {
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS started_at TIMESTAMP;
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS white_time_ms INTEGER NOT NULL DEFAULT 600000;
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS black_time_ms INTEGER NOT NULL DEFAULT 600000;
+    ALTER TABLE rooms ADD COLUMN IF NOT EXISTS match_time_ms INTEGER NOT NULL DEFAULT ${DEFAULT_MATCH_TIME_MS};
+    ALTER TABLE rooms ADD COLUMN IF NOT EXISTS increment_ms INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS turn_started_at TIMESTAMP;
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS position_fen TEXT;
 
@@ -502,7 +509,7 @@ app.post('/api/matches/:roomId/start', async (req, res) => {
   try {
     await client.query('BEGIN');
     const roomResult = await client.query(
-      'SELECT players, started_at, status, events, last_id FROM rooms WHERE id = $1 FOR UPDATE',
+      'SELECT players, started_at, status, events, last_id, match_time_ms, increment_ms FROM rooms WHERE id = $1 FOR UPDATE',
       [roomId]
     );
     const room = roomResult.rows[0];
@@ -518,6 +525,12 @@ app.post('/api/matches/:roomId/start', async (req, res) => {
     if (room.started_at) {
       await client.query('COMMIT');
       return res.json({ started: true, alreadyStarted: true });
+    }
+    const matchTimeMs = room.match_time_ms ?? DEFAULT_MATCH_TIME_MS;
+    const incrementMs = room.increment_ms ?? 0;
+    if (!MATCH_TIME_OPTIONS_MS.has(matchTimeMs) || !INCREMENT_OPTIONS_MS.has(incrementMs)) {
+      await client.query('ROLLBACK');
+      return res.status(500).json({ error: 'Invalid room time settings' });
     }
 
     const userIds = [players.white, players.black];
@@ -554,7 +567,7 @@ app.post('/api/matches/:roomId/start', async (req, res) => {
       type: 'match_started',
       roomId,
       senderId: userId,
-      payload: { whiteTimeMs: MATCH_TIME_MS, blackTimeMs: MATCH_TIME_MS, currentTurn: 'white' },
+      payload: { whiteTimeMs: matchTimeMs, blackTimeMs: matchTimeMs, incrementMs, currentTurn: 'white' },
     };
     const eventId = appendRoomEvent(events, room, startEvent);
 
@@ -565,12 +578,14 @@ app.post('/api/matches/:roomId/start', async (req, res) => {
            turn_started_at = CURRENT_TIMESTAMP,
            white_time_ms = $1,
            black_time_ms = $1,
-           events = $2,
-           last_id = $3,
-           position_fen = $4,
+           match_time_ms = $1,
+           increment_ms = $2,
+           events = $3,
+           last_id = $4,
+           position_fen = $5,
            status = 'active'
-           WHERE id = $5`,
-      [MATCH_TIME_MS, JSON.stringify(events), room.last_id, new Chess().fen(), roomId]
+           WHERE id = $6`,
+      [matchTimeMs, incrementMs, JSON.stringify(events), room.last_id, new Chess().fen(), roomId]
     );
     const updatedBalances = await client.query(
       'SELECT user_id, balance FROM internal_star_balances WHERE user_id = ANY($1)',
@@ -581,13 +596,64 @@ app.post('/api/matches/:roomId/start', async (req, res) => {
       started: true,
       eventId,
       stake: STAKE_STARS,
-      matchTimeMs: MATCH_TIME_MS,
+      matchTimeMs,
+      incrementMs,
       balances: Object.fromEntries(updatedBalances.rows.map((row) => [row.user_id, row.balance])),
     });
   } catch (error) {
     await client.query('ROLLBACK');
     console.error(`[POST /api/matches/${roomId}/start] Error:`, error);
     return res.status(500).json({ error: 'Internal Server Error' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/matches/:roomId/settings', async (req, res) => {
+  const roomId = req.params.roomId;
+  const userId = String(req.body?.userId ?? '');
+  const matchTimeMs = req.body?.matchTimeMs;
+  const incrementMs = req.body?.incrementMs;
+
+  if (!userId || !verifyTelegramUser(req.body?.initData, userId)) {
+    return res.status(401).json({ error: 'Invalid Telegram identity' });
+  }
+  if (!MATCH_TIME_OPTIONS_MS.has(matchTimeMs) || !INCREMENT_OPTIONS_MS.has(incrementMs)) {
+    return res.status(400).json({ error: 'Invalid match time settings' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query(
+      'SELECT players, started_at, status FROM rooms WHERE id = $1 FOR UPDATE',
+      [roomId]
+    );
+    const room = result.rows[0];
+    const players = ensureParsedJsonb(room?.players, {});
+    if (!room || !Object.values(players).includes(userId)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'User must be a player in this room' });
+    }
+    if (!players.white || !players.black) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Both players must join before choosing time settings' });
+    }
+    if (room.started_at || room.status !== 'active') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Match settings can no longer be changed' });
+    }
+
+    await client.query(
+      'UPDATE rooms SET match_time_ms = $1, increment_ms = $2 WHERE id = $3',
+      [matchTimeMs, incrementMs, roomId]
+    );
+    await client.query('COMMIT');
+    return res.json({ matchTimeMs, incrementMs });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error(`[POST /api/matches/${roomId}/settings] Error:`, error);
+    return res.status(500).json({ error: 'Could not save match time settings' });
   } finally {
     client.release();
   }
@@ -752,43 +818,43 @@ app.post('/rooms/:roomId/events', async (req, res) => {
       if (desired !== 'white' && desired !== 'black') {
         return res.status(400).json({ error: 'Invalid player color' });
       }
-      // console.log(`[presence] room=${roomId} sender=${senderId} desired=${desired} !!!playerName=${playerName}`);
-      if (message.payload?.joined) {
-        const otherColor = desired === 'white' ? 'black' : 'white';
-        if ((room.players[desired] && room.players[desired] !== senderId)
-          || room.players[otherColor] === senderId) {
-          return res.status(409).json({ error: 'Player color is already assigned' });
-        }
-        if (desired === 'white') {
-          room.players.white = senderId;
-          if (playerName) {
-            room.player_names = room.player_names || {};
-            room.player_names.white = playerName;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await client.query('SELECT * FROM rooms WHERE id = $1 FOR UPDATE', [roomId]);
+        const row = result.rows[0];
+        const players = ensureParsedJsonb(row?.players, {});
+        const playerNames = ensureParsedJsonb(row?.player_names, {});
+        let assignedColor = players.white === senderId
+          ? 'white'
+          : players.black === senderId
+            ? 'black'
+            : null;
+
+        if (message.payload?.joined && !assignedColor) {
+          if (players[desired] && players[desired] !== senderId) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ error: 'Player color is already assigned' });
           }
-        } else if (desired === 'black') {
-          room.players.black = senderId;
-          if (playerName) {
-            room.player_names = room.player_names || {};
-            room.player_names.black = playerName;
-          }
+          assignedColor = desired;
+          players[assignedColor] = senderId;
+          if (playerName) playerNames[assignedColor] = playerName;
         }
+
+        const events = ensureParsedJsonb(row.events, []);
+        const id = appendRoomEvent(events, row, message);
+        await client.query(
+          'UPDATE rooms SET players = $1, player_names = $2, events = $3, last_id = $4 WHERE id = $5',
+          [JSON.stringify(players), JSON.stringify(playerNames), JSON.stringify(events), row.last_id, roomId]
+        );
+        await client.query('COMMIT');
+        return res.status(201).json({ id, color: assignedColor });
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
       }
-    
-      // Обновляем базу данных с новыми данными игроков
-      await pool.query(
-        'UPDATE rooms SET players = $1, player_names = $2 WHERE id = $3',
-        [JSON.stringify(room.players), JSON.stringify(room.player_names || {}), roomId]
-      );
-    
-      const id = await addEvent(room, message);
-      console.log(
-        `[presence] room=${roomId} id=${id} sender=${senderId} desired=${desired} players=`,
-        room.players,
-        'names=',
-        room.player_names
-      );
-    
-      return res.status(201).json({ id });
     }
     
 
@@ -861,8 +927,8 @@ app.post('/rooms/:roomId/events', async (req, res) => {
         const nextTurn = currentTurn === 'white' ? 'black' : 'white';
         const nextClockColumn = nextTurn === 'white' ? 'white_time_ms' : 'black_time_ms';
         const updates = {
-          white_time_ms: currentTurn === 'white' ? remaining : row.white_time_ms,
-          black_time_ms: currentTurn === 'black' ? remaining : row.black_time_ms,
+          white_time_ms: currentTurn === 'white' ? remaining + row.increment_ms : row.white_time_ms,
+          black_time_ms: currentTurn === 'black' ? remaining + row.increment_ms : row.black_time_ms,
         };
         let winner = null;
         if (game.isCheckmate()) {
@@ -956,6 +1022,8 @@ app.get('/rooms/:roomId/events', async (req, res) => {
       currentTurn: row.current_turn,
       whiteTimeMs: row.white_time_ms,
       blackTimeMs: row.black_time_ms,
+      matchTimeMs: row.match_time_ms,
+      incrementMs: row.increment_ms,
       turnStartedAt: row.turn_started_at,
       serverTime: Date.now(),
       stake: STAKE_STARS,
