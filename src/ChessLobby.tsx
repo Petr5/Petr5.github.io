@@ -52,6 +52,58 @@ const initialBoard: ChessPiece[][] = [
   ]
 ];
 
+function boardFromFen(fen: string): { board: ChessPiece[][]; currentTurn: PlayerColor } {
+  const [piecePlacement, activeColor, castlingRights] = fen.split(' ');
+  const ranks = piecePlacement?.split('/');
+  if (ranks?.length !== 8 || (activeColor !== 'w' && activeColor !== 'b')) {
+    throw new Error('Invalid saved chess position');
+  }
+
+  const pieceNames: Record<string, string> = {
+    p: 'pawn',
+    n: 'knight',
+    b: 'bishop',
+    r: 'rook',
+    q: 'queen',
+    k: 'king',
+  };
+  const board = ranks.map((rank) => {
+    const cells: ChessPiece[] = [];
+    for (const symbol of rank) {
+      const emptySquares = Number(symbol);
+      if (Number.isInteger(emptySquares) && emptySquares >= 1 && emptySquares <= 8) {
+        cells.push(...Array.from({ length: emptySquares }, () => ({ piece: null, color: null })));
+        continue;
+      }
+
+      const piece = pieceNames[symbol.toLowerCase()];
+      if (!piece) throw new Error('Invalid saved chess position');
+      const color = symbol === symbol.toUpperCase() ? 'white' : 'black';
+      cells.push({ piece, color });
+    }
+    if (cells.length !== 8) throw new Error('Invalid saved chess position');
+    return cells;
+  });
+
+  const rights = castlingRights || '-';
+  const homeRows = { white: 7, black: 0 };
+  for (const color of ['white', 'black'] as const) {
+    const king = board[homeRows[color]][4];
+    if (king.piece === 'king' && king.color === color) {
+      king.hasMoved = color === 'white'
+        ? !/[KQ]/.test(rights)
+        : !/[kq]/.test(rights);
+    }
+
+    for (const [col, right] of [[0, color === 'white' ? 'Q' : 'q'], [7, color === 'white' ? 'K' : 'k']] as const) {
+      const rook = board[homeRows[color]][col];
+      if (rook.piece === 'rook' && rook.color === color) rook.hasMoved = !rights.includes(right);
+    }
+  }
+
+  return { board, currentTurn: activeColor === 'w' ? 'white' : 'black' };
+}
+
 // Добавляем функцию isPathClear
 function isPathClear(
   fromRow: number,
@@ -368,6 +420,8 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [opponentJoined, setOpponentJoined] = useState(false);
   const [matchStarted, setMatchStarted] = useState(false);
+  const [positionReady, setPositionReady] = useState(false);
+  const [positionError, setPositionError] = useState<string | null>(null);
   const [serverClock, setServerClock] = useState<ServerClock | null>(null);
   const [clockReceivedAt, setClockReceivedAt] = useState(0);
   const [clockNow, setClockNow] = useState(() => performance.now());
@@ -489,7 +543,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   ]);
 
   // Восстановление состояния партии по истории событий
-  const restoreGameState = useCallback(async (roomId: string) => {
+  const restoreGameState = useCallback(async (roomId: string): Promise<string> => {
     // Определяем базу API
     let apiBase = (import.meta as any).env?.VITE_API_BASE?.trim();
     if (!apiBase && typeof window !== 'undefined') {
@@ -498,75 +552,96 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         apiBase = 'http://localhost:3000';
       }
     }
-    if (!apiBase) return;
-    try {
-      const res = await fetch(`${apiBase}/rooms/${encodeURIComponent(roomId)}/events`);
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data.clock) {
-        setServerClock(data.clock);
-        setClockReceivedAt(performance.now());
-        setMatchStarted(data.clock.started);
-        setCurrentTurn(data.clock.currentTurn);
-        setStakeAmount(data.clock.stake);
-        setPrizeAmount(data.clock.prize);
-        setMatchTimeMs(data.clock.matchTimeMs);
-        setIncrementMs(data.clock.incrementMs);
-      }
-      // data.events: [{ message: NetMessage }]
-      let curBoard: ChessPiece[][] = initialBoard.map(row => row.map(cell => ({ ...cell })));
-      let curTurn: 'white' | 'black' = 'white';
-      let gameWinner: 'white' | 'black' | null = null;
-      let restoredEndReason: 'checkmate' | 'timeout' = 'checkmate';
-      let restoredPrize = 15;
-      for (const evt of data.events) {
-        const msg = evt.message || evt; // evt может быть либо {message}, либо сразу NetMessage
-        if (msg.type === 'move') {
-          const { fromRow, fromCol, toRow, toCol, promotion } = msg.payload;
-          const mover = curBoard[fromRow][fromCol];
-          if (!mover.piece) continue;
-          // Рокировка
-          if (mover.piece === 'king' && Math.abs(toCol - fromCol) === 2) {
-            // Перемещаем короля
-            curBoard[toRow][toCol] = mover;
-            curBoard[fromRow][fromCol] = { piece: null, color: null };
-            // Перемещаем ладью
-            const isKingSide = toCol > fromCol;
-            const rookFromCol = isKingSide ? 7 : 0;
-            const rookToCol = isKingSide ? toCol - 1 : toCol + 1;
-            curBoard[toRow][rookToCol] = curBoard[fromRow][rookFromCol];
-            curBoard[fromRow][rookFromCol] = { piece: null, color: null };
-            if (curBoard[toRow][rookToCol]) curBoard[toRow][rookToCol].hasMoved = true;
-            if (curBoard[toRow][toCol]) curBoard[toRow][toCol].hasMoved = true;
-          } else {
-            // Обычный ход
-            curBoard[toRow][toCol] = mover;
-            curBoard[fromRow][fromCol] = { piece: null, color: null };
-            // Превращение пешки
-            if (promotion && mover.piece === 'pawn') {
-              curBoard[toRow][toCol] = { piece: promotion, color: mover.color };
-            }
-            if (curBoard[toRow][toCol].piece === 'king' || curBoard[toRow][toCol].piece === 'rook') {
-              curBoard[toRow][toCol].hasMoved = true;
-            }
-          }
-          curTurn = curTurn === 'white' ? 'black' : 'white';
-        } else if (msg.type === 'game_end' && msg.payload?.winner) {
-          gameWinner = msg.payload.winner;
-          restoredEndReason = msg.payload.reason;
-          restoredPrize = msg.payload.prize;
-        }
-      }
-      setBoard(curBoard.map(row => row.map(cell => ({ ...cell }))));
-      setCurrentTurn(curTurn);
-      if (gameWinner) {
-        setWinner(gameWinner);
-        setEndReason(restoredEndReason);
-        setPrizeAmount(restoredPrize);
-      }
-    } catch (e) {
-      // Ошибка загрузки — оставляем начальное состояние
+    if (!apiBase) throw new Error('Не удалось определить адрес сервера игры.');
+    const res = await fetch(`${apiBase.replace(/\/$/, '')}/rooms/${encodeURIComponent(roomId)}/events`);
+    if (!res.ok) throw new Error(`Не удалось загрузить позицию: ${res.status}`);
+    const data: {
+      events: Array<{
+        id: string;
+        message: {
+          type: string;
+          payload?: {
+            fromRow?: number;
+            fromCol?: number;
+            toRow?: number;
+            toCol?: number;
+            promotion?: 'queen' | 'rook' | 'bishop' | 'knight';
+            winner?: PlayerColor;
+            reason?: 'checkmate' | 'timeout';
+            prize?: number;
+          };
+        };
+      }>;
+      clock?: ServerClock;
+    } = await res.json();
+    if (data.clock) {
+      setServerClock(data.clock);
+      setClockReceivedAt(performance.now());
+      setMatchStarted(data.clock.started);
+      setCurrentTurn(data.clock.currentTurn);
+      setStakeAmount(data.clock.stake);
+      setPrizeAmount(data.clock.prize);
+      setMatchTimeMs(data.clock.matchTimeMs);
+      setIncrementMs(data.clock.incrementMs);
+      setOpponentJoined(data.clock.playersJoined ?? false);
     }
+
+    let curBoard: ChessPiece[][] = initialBoard.map(row => row.map(cell => ({ ...cell })));
+    let curTurn: PlayerColor = 'white';
+    if (data.clock?.positionFen) {
+      const restored = boardFromFen(data.clock.positionFen);
+      curBoard = restored.board;
+      curTurn = restored.currentTurn;
+    }
+    let gameWinner: 'white' | 'black' | null = null;
+    let restoredEndReason: 'checkmate' | 'timeout' = 'checkmate';
+    let restoredPrize = 15;
+    for (const evt of data.events) {
+      const msg = evt.message;
+      if (msg.type === 'move' && !data.clock?.positionFen && msg.payload) {
+        const { fromRow, fromCol, toRow, toCol, promotion } = msg.payload;
+        if (typeof fromRow !== 'number' || typeof fromCol !== 'number'
+          || typeof toRow !== 'number' || typeof toCol !== 'number'
+          || ![fromRow, fromCol, toRow, toCol].every(Number.isInteger)
+          || fromRow < 0 || fromRow > 7 || fromCol < 0 || fromCol > 7
+          || toRow < 0 || toRow > 7 || toCol < 0 || toCol > 7) continue;
+        const mover = curBoard[fromRow][fromCol];
+        if (!mover.piece) continue;
+        if (mover.piece === 'king' && Math.abs(toCol - fromCol) === 2) {
+          curBoard[toRow][toCol] = mover;
+          curBoard[fromRow][fromCol] = { piece: null, color: null };
+          const isKingSide = toCol > fromCol;
+          const rookFromCol = isKingSide ? 7 : 0;
+          const rookToCol = isKingSide ? toCol - 1 : toCol + 1;
+          curBoard[toRow][rookToCol] = curBoard[fromRow][rookFromCol];
+          curBoard[fromRow][rookFromCol] = { piece: null, color: null };
+          if (curBoard[toRow][rookToCol]) curBoard[toRow][rookToCol].hasMoved = true;
+          if (curBoard[toRow][toCol]) curBoard[toRow][toCol].hasMoved = true;
+        } else {
+          curBoard[toRow][toCol] = mover;
+          curBoard[fromRow][fromCol] = { piece: null, color: null };
+          if (promotion && mover.piece === 'pawn') {
+            curBoard[toRow][toCol] = { piece: promotion, color: mover.color };
+          }
+          if (curBoard[toRow][toCol].piece === 'king' || curBoard[toRow][toCol].piece === 'rook') {
+            curBoard[toRow][toCol].hasMoved = true;
+          }
+        }
+        curTurn = curTurn === 'white' ? 'black' : 'white';
+      } else if (msg.type === 'game_end' && msg.payload?.winner) {
+        gameWinner = msg.payload.winner;
+        restoredEndReason = msg.payload.reason ?? 'checkmate';
+        restoredPrize = msg.payload.prize ?? 15;
+      }
+    }
+    setBoard(curBoard.map(row => row.map(cell => ({ ...cell }))));
+    setCurrentTurn(data.clock?.positionFen ? curTurn : data.clock?.currentTurn ?? curTurn);
+    if (gameWinner) {
+      setWinner(gameWinner);
+      setEndReason(restoredEndReason);
+      setPrizeAmount(restoredPrize);
+    }
+    return data.events[data.events.length - 1]?.id ?? '';
   }, []);
 
   const saveTimeSettings = useCallback(async (nextMatchTimeMs: number, nextIncrementMs: number) => {
@@ -727,77 +802,99 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     setWinner(null);
     setMatchStarted(false);
     setServerClock(null);
+    setPositionReady(false);
+    setPositionError(null);
+    setBoard(initialBoard.map(row => row.map(cell => ({ ...cell }))));
     setMatchTimeMs(DEFAULT_MATCH_TIME_MS);
     setIncrementMs(0);
     setSettingsError(null);
-    restoreGameState(roomId);
+    let cancelled = false;
+    const initializeLobby = async () => {
+      try {
+        const initialEventId = await restoreGameState(roomId);
+        if (cancelled) return;
 
-    const meId = String(telegram.user?.id ?? (typeof crypto !== 'undefined' ? crypto.randomUUID() : Math.random().toString(36).slice(2)));
-    selfIdRef.current = meId;
-    const meName = telegram.user?.username || telegram.user?.first_name || 'Player';
+        const meId = String(telegram.user?.id ?? (typeof crypto !== 'undefined' ? crypto.randomUUID() : Math.random().toString(36).slice(2)));
+        selfIdRef.current = meId;
+        const meName = telegram.user?.username || telegram.user?.first_name || 'Player';
 
-    // Если мы зашли по приглашению (есть start_param) — будем играть чёрными, иначе белыми
-    const color: PlayerColor = telegram.startParam === roomId ? 'black' : 'white';
-    selfColorRef.current = color;
-    setSelfColor(color);
+        // Если мы зашли по приглашению (есть start_param) — будем играть чёрными, иначе белыми
+        const color: PlayerColor = telegram.startParam === roomId ? 'black' : 'white';
+        selfColorRef.current = color;
+        setSelfColor(color);
 
-    // Создаём клиент лобби (пока транспорт локальный; заменим на WS позже)
-    if (lobbyRef.current) {
-      lobbyRef.current.dispose();
-    }
-    lobbyRef.current = new LobbyClient({
-      roomId: roomId,
-      self: { userId: meId, displayName: meName },
-      selfColor: color,
-      initData: telegram.initData,
-      events: {
-        onOpponentJoined: () => {
-          setOpponentJoined(true);
-        },
-        onSelfColor: (assignedColor) => {
-          selfColorRef.current = assignedColor;
-          setSelfColor(assignedColor);
-        },
-        onMove: (_opponent, payload) => {
-          // Применяем ход соперника через ref, чтобы не терять актуальное состояние
-          applyRemoteMoveRef.current && applyRemoteMoveRef.current(payload);
-        },
-        onClock: (clock) => {
-          setServerClock(clock);
-          setClockReceivedAt(performance.now());
-          setStakeAmount(clock.stake);
-          setPrizeAmount(clock.prize);
-          setMatchTimeMs(clock.matchTimeMs);
-          setIncrementMs(clock.incrementMs);
-          if (clock.started) {
-            setMatchStarted(true);
-            setCurrentTurn(clock.currentTurn);
-          }
-        },
-        onMatchStarted: () => {
-          setMatchStarted(true);
-          void refreshInternalBalance();
-        },
-        onGameEnd: (winningColor, reason, prize) => {
-          setWinner(winningColor);
-          setEndReason(reason);
-          setPrizeAmount(prize);
-          void refreshInternalBalance();
-          if (winningColor === selfColorRef.current && telegram.isTelegramApp) {
-            telegram.showAlert(`Вы победили! Начислено ${prize} внутренних звёзд.`);
-          }
-        },
-      },
-    });
+        if (lobbyRef.current) lobbyRef.current.dispose();
+        lobbyRef.current = new LobbyClient({
+          roomId,
+          self: { userId: meId, displayName: meName },
+          selfColor: color,
+          initialEventId,
+          initData: telegram.initData,
+          events: {
+            onOpponentJoined: () => {
+              setOpponentJoined(true);
+            },
+            onSelfColor: (assignedColor) => {
+              selfColorRef.current = assignedColor;
+              setSelfColor(assignedColor);
+            },
+            onMove: (_opponent, payload) => {
+              applyRemoteMoveRef.current?.(payload);
+            },
+            onClock: (clock) => {
+              setServerClock(clock);
+              setClockReceivedAt(performance.now());
+              setOpponentJoined(clock.playersJoined ?? false);
+              setStakeAmount(clock.stake);
+              setPrizeAmount(clock.prize);
+              setMatchTimeMs(clock.matchTimeMs);
+              setIncrementMs(clock.incrementMs);
+              if (clock.started) {
+                setMatchStarted(true);
+                setCurrentTurn(clock.currentTurn);
+                if (clock.positionFen) {
+                  try {
+                    const restored = boardFromFen(clock.positionFen);
+                    setBoard(restored.board.map(row => row.map(cell => ({ ...cell }))));
+                    setCurrentTurn(restored.currentTurn);
+                  } catch (error) {
+                    console.error('Не удалось синхронизировать позицию шахматной доски:', error);
+                  }
+                }
+              }
+            },
+            onMatchStarted: () => {
+              setMatchStarted(true);
+              void refreshInternalBalance();
+            },
+            onGameEnd: (winningColor, reason, prize) => {
+              setWinner(winningColor);
+              setEndReason(reason);
+              setPrizeAmount(prize);
+              void refreshInternalBalance();
+              if (winningColor === selfColorRef.current && telegram.isTelegramApp) {
+                telegram.showAlert(`Вы победили! Начислено ${prize} внутренних звёзд.`);
+              }
+            },
+          },
+        });
 
-    // Подготовим ссылку-приглашение в бота
-    const botUsername = (import.meta as any).env?.VITE_TG_BOT_USERNAME || '';
-    const deepLink = botUsername
-      ? `https://t.me/${botUsername}?startapp=${roomId}`
-      : `${window.location.origin}?room=${roomId}`;
-    setInviteUrl(deepLink);
+        const botUsername = (import.meta as any).env?.VITE_TG_BOT_USERNAME || '';
+        const deepLink = botUsername
+          ? `https://t.me/${botUsername}?startapp=${roomId}`
+          : `${window.location.origin}?room=${roomId}`;
+        setInviteUrl(deepLink);
+        setPositionReady(true);
+      } catch (error) {
+        if (cancelled) return;
+        console.error('Не удалось восстановить позицию партии:', error);
+        setPositionError('Не удалось загрузить позицию партии. Проверьте соединение и попробуйте ещё раз.');
+      }
+    };
+    void initializeLobby();
 
     return () => {
+      cancelled = true;
       lobbyRef.current?.dispose();
       lobbyRef.current = null;
     };
@@ -1028,16 +1125,19 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           currentTurn,
           board
         )) {
-          // Проверка на рокировку
-          if (board[selectedPiece.row][selectedPiece.col].piece === 'king' &&
-              Math.abs(newCol - selectedPiece.col) === 2) {
-            handleCastling(selectedPiece.row, selectedPiece.col, newRow, newCol);
-          }
-
           // Обновление доски
-          const newBoard = [...board];
+          const newBoard = board.map(row => row.map(cell => ({ ...cell })));
           newBoard[newRow][newCol] = board[selectedPiece.row][selectedPiece.col];
           newBoard[selectedPiece.row][selectedPiece.col] = { piece: null, color: null };
+          if (board[selectedPiece.row][selectedPiece.col].piece === 'king' &&
+              Math.abs(newCol - selectedPiece.col) === 2) {
+            const isKingSide = newCol > selectedPiece.col;
+            const rookFromCol = isKingSide ? 7 : 0;
+            const rookToCol = isKingSide ? newCol - 1 : newCol + 1;
+            newBoard[newRow][rookToCol] = newBoard[newRow][rookFromCol];
+            newBoard[newRow][rookToCol].hasMoved = true;
+            newBoard[newRow][rookFromCol] = { piece: null, color: null };
+          }
           
           // Превращение пешки
           const movedPiece = newBoard[newRow][newCol];
@@ -1188,16 +1288,19 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           currentTurn,
           board
         )) {
-          // Проверка на рокировку
-          if (board[selectedPiece.row][selectedPiece.col].piece === 'king' &&
-              Math.abs(newCol - selectedPiece.col) === 2) {
-            handleCastling(selectedPiece.row, selectedPiece.col, newRow, newCol);
-          }
-
           // Обновление доски
-          const newBoard = [...board];
+          const newBoard = board.map(row => row.map(cell => ({ ...cell })));
           newBoard[newRow][newCol] = board[selectedPiece.row][selectedPiece.col];
           newBoard[selectedPiece.row][selectedPiece.col] = { piece: null, color: null };
+          if (board[selectedPiece.row][selectedPiece.col].piece === 'king' &&
+              Math.abs(newCol - selectedPiece.col) === 2) {
+            const isKingSide = newCol > selectedPiece.col;
+            const rookFromCol = isKingSide ? 7 : 0;
+            const rookToCol = isKingSide ? newCol - 1 : newCol + 1;
+            newBoard[newRow][rookToCol] = newBoard[newRow][rookFromCol];
+            newBoard[newRow][rookToCol].hasMoved = true;
+            newBoard[newRow][rookFromCol] = { piece: null, color: null };
+          }
           
           // Превращение пешки
           const movedPiece = newBoard[newRow][newCol];
@@ -1262,14 +1365,18 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     const color = mover.color as 'white' | 'black';
     if (!isValidMove(mover.piece, fromRow, fromCol, toRow, toCol, color, board)) return;
 
-    // Рокировка
-    if (mover.piece === 'king' && Math.abs(toCol - fromCol) === 2) {
-      handleCastling(fromRow, fromCol, toRow, toCol);
-    }
-
-    const newBoard = [...board];
+    const newBoard = board.map(row => row.map(cell => ({ ...cell })));
     newBoard[toRow][toCol] = newBoard[fromRow][fromCol];
     newBoard[fromRow][fromCol] = { piece: null, color: null };
+
+    if (mover.piece === 'king' && Math.abs(toCol - fromCol) === 2) {
+      const isKingSide = toCol > fromCol;
+      const rookFromCol = isKingSide ? 7 : 0;
+      const rookToCol = isKingSide ? toCol - 1 : toCol + 1;
+      newBoard[toRow][rookToCol] = newBoard[toRow][rookFromCol];
+      newBoard[toRow][rookToCol].hasMoved = true;
+      newBoard[toRow][rookFromCol] = { piece: null, color: null };
+    }
 
     // Превращение пешки (если передано в payload)
     if (promo && newBoard[toRow][toCol].piece === 'pawn') {
@@ -1492,6 +1599,20 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           Чёрные {formatClock(remainingTime('black'))}
         </span>
       </div>
+      {positionError ? (
+        <div className="p-6 text-center text-red-700" role="alert">
+          <p>{positionError}</p>
+          <button
+            type="button"
+            className="mt-3 rounded bg-blue-600 px-4 py-2 font-semibold text-white"
+            onClick={() => window.location.reload()}
+          >
+            Попробовать снова
+          </button>
+        </div>
+      ) : !positionReady ? (
+        <p className="p-6 text-center text-gray-700" role="status">Загружаем позицию партии…</p>
+      ) : (
       <div ref={boardContainerRef} className={`relative w-[100vw] max-w-[504px] md:max-w-[672px] lg:max-w-[800px] aspect-square touch-none`}>
         <div className={`grid grid-cols-8 border-4 border-gray-800 bg-white absolute inset-0 ${selfColor === 'black' ? '' : ''}`}>
           {(() => {
@@ -1532,6 +1653,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           )}
         </div>
       </div>
+      )}
     </div>
   );
 };

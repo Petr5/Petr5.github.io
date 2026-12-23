@@ -29,6 +29,7 @@ export class LobbyClient {
     roomId: string;
     self: UserIdentity;
     selfColor: PlayerColor;
+    initialEventId?: string;
     initData?: string;
     events?: LobbyEvents;
   }) {
@@ -54,7 +55,7 @@ export class LobbyClient {
 
     this.transport.onMessage((message) => this.handleMessage(message));
     this.transport.onClock?.((clock) => this.events.onClock?.(clock));
-    this.transport.connect(this.getChannelName(params.roomId));
+    this.transport.connect(this.getChannelName(params.roomId), params.initialEventId);
     this.announcePresence(true);
   }
 

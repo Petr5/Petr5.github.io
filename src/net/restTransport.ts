@@ -17,11 +17,11 @@ export class RestTransport implements Transport {
     this.initData = initData;
   }
 
-  connect(channelName: string): void {
+  connect(channelName: string, afterEventId = ''): void {
     // channelName ожидается вида chess-room-<roomId>
     const match = channelName.match(/^chess-room-(.+)$/);
     this.roomId = match ? match[1] : channelName;
-    this.startPolling();
+    this.startPolling(afterEventId);
   }
 
   disconnect(): void {
@@ -48,10 +48,10 @@ export class RestTransport implements Transport {
     this.onClockHandler = handler;
   }
 
-  private async startPolling(): Promise<void> {
+  private async startPolling(initialEventId: string): Promise<void> {
     if (!this.roomId || this.polling) return;
     this.polling = true;
-    let lastEventId = '';
+    let lastEventId = initialEventId;
     while (this.polling) {
       try {
         const res = await fetch(`${this.baseUrl}/rooms/${encodeURIComponent(this.roomId)}/events?after=${encodeURIComponent(lastEventId)}`, {

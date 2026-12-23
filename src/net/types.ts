@@ -28,6 +28,8 @@ export interface ServerClock {
   blackTimeMs: number;
   matchTimeMs: number;
   incrementMs: number;
+  positionFen?: string | null;
+  playersJoined?: boolean;
   turnStartedAt: string | null;
   serverTime: number;
   stake: number;
@@ -35,7 +37,7 @@ export interface ServerClock {
 }
 
 export interface Transport {
-  connect(channelName: string): void;
+  connect(channelName: string, afterEventId?: string): void;
   disconnect(): void;
   send(message: NetMessage): void | Promise<unknown>;
   onMessage(handler: (message: NetMessage) => void): void;

@@ -1,5 +1,5 @@
 // ... existing code ...
-import React, { useEffect, useCallback, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useCallback, useState } from 'react';
 import { useTelegram } from './telegram/useTelegram';
 import './index.css';
 import ChessLobby from './ChessLobby';
@@ -22,7 +22,9 @@ const App: React.FC = () => {
         initData,
     } = useTelegram();
 
-    const [roomId, setRoomId] = useState<string | null>(null);
+    const [roomId, setRoomId] = useState<string | null>(
+        () => new URLSearchParams(window.location.search).get('room')
+    );
     const [showMyGames, setShowMyGames] = useState<boolean>(false);
     const [internalStars, setInternalStars] = useState<number | null>(null);
 
@@ -94,6 +96,16 @@ const App: React.FC = () => {
             setRoomId(startParam);
         }
     }, [startParam]);
+
+    useLayoutEffect(() => {
+        const url = new URL(window.location.href);
+        if (roomId) {
+            url.searchParams.set('room', roomId);
+        } else {
+            url.searchParams.delete('room');
+        }
+        window.history.replaceState(window.history.state, '', url);
+    }, [roomId]);
 
     // Утилитарная функция для генерации deeplink
     const generateDeepLink = useCallback((id: string) => {

@@ -42,6 +42,7 @@ async function initDb() {
           players JSONB NOT NULL DEFAULT '{}',
           player_names JSONB NOT NULL DEFAULT '{}',
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          finished_at TIMESTAMP,
           status VARCHAR(20) DEFAULT 'active',
           started_at TIMESTAMP,
           white_time_ms INTEGER NOT NULL DEFAULT 600000,
@@ -55,6 +56,7 @@ async function initDb() {
 
   await pool.query(`
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS started_at TIMESTAMP;
+    ALTER TABLE rooms ADD COLUMN IF NOT EXISTS finished_at TIMESTAMP;
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS white_time_ms INTEGER NOT NULL DEFAULT 600000;
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS black_time_ms INTEGER NOT NULL DEFAULT 600000;
     ALTER TABLE rooms ADD COLUMN IF NOT EXISTS match_time_ms INTEGER NOT NULL DEFAULT ${DEFAULT_MATCH_TIME_MS};
@@ -443,6 +445,7 @@ app.get('/api/games/:userId', async (req, res) => {
           current_turn,
           last_id,
           created_at,
+          finished_at,
           COALESCE(status, 'active') as status,
           CASE 
             WHEN events @> '[{"type": "game_end", "payload": {"winner": "white"}}]' THEN 'white'
@@ -452,7 +455,7 @@ app.get('/api/games/:userId', async (req, res) => {
         FROM rooms 
         WHERE players->>'white' = $1 
            OR players->>'black' = $1
-        ORDER BY id DESC
+        ORDER BY COALESCE(finished_at, created_at) DESC, created_at DESC, id DESC
         LIMIT 50
       `, [userId]);
       
@@ -463,6 +466,7 @@ app.get('/api/games/:userId', async (req, res) => {
         current_turn: row.current_turn,
         last_id: row.last_id,
         created_at: row.created_at,
+        finished_at: row.finished_at,
         status: row.status,
         winner: row.winner
       }));
@@ -890,7 +894,8 @@ app.post('/rooms/:roomId/events', async (req, res) => {
           const eventId = appendRoomEvent(events, row, endMessage);
           await awardInternalStars(client, roomId, winnerId);
           await client.query(
-            `UPDATE rooms SET events = $1, last_id = $2, status = 'finished', ${clockColumn} = 0 WHERE id = $3`,
+            `UPDATE rooms SET events = $1, last_id = $2, status = 'finished',
+               finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP), ${clockColumn} = 0 WHERE id = $3`,
             [JSON.stringify(events), row.last_id, roomId]
           );
           await client.query('COMMIT');
@@ -921,6 +926,10 @@ app.post('/rooms/:roomId/events', async (req, res) => {
           await client.query('ROLLBACK');
           return res.status(400).json({ error: 'Illegal move' });
         }
+        if (!move) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: 'Illegal move' });
+        }
 
         const moveMessage = { ...message, payload: { ...message.payload, san: move.san } };
         const eventId = appendRoomEvent(events, row, moveMessage);
@@ -945,7 +954,9 @@ app.post('/rooms/:roomId/events', async (req, res) => {
         await client.query(
           `UPDATE rooms SET events = $1, last_id = $2, current_turn = $3, position_fen = $4,
              white_time_ms = $5, black_time_ms = $6, turn_started_at = CURRENT_TIMESTAMP,
-             status = $7 WHERE id = $8`,
+             status = $7::varchar,
+             finished_at = CASE WHEN $7::text = 'finished' THEN CURRENT_TIMESTAMP ELSE finished_at END
+           WHERE id = $8`,
           [JSON.stringify(events), row.last_id, nextTurn, game.fen(), updates.white_time_ms,
             updates.black_time_ms, winner ? 'finished' : 'active', roomId]
         );
@@ -1000,7 +1011,8 @@ app.get('/rooms/:roomId/events', async (req, res) => {
         appendRoomEvent(events, row, message);
         await awardInternalStars(client, roomId, winnerId);
         await client.query(
-          `UPDATE rooms SET events = $1, last_id = $2, status = 'finished', ${clockColumn} = 0 WHERE id = $3`,
+          `UPDATE rooms SET events = $1, last_id = $2, status = 'finished',
+             finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP), ${clockColumn} = 0 WHERE id = $3`,
           [JSON.stringify(events), row.last_id, roomId]
         );
         row[clockColumn] = 0;
@@ -1024,6 +1036,8 @@ app.get('/rooms/:roomId/events', async (req, res) => {
       blackTimeMs: row.black_time_ms,
       matchTimeMs: row.match_time_ms,
       incrementMs: row.increment_ms,
+      positionFen: row.position_fen,
+      playersJoined: Boolean(ensureParsedJsonb(row.players, {}).white && ensureParsedJsonb(row.players, {}).black),
       turnStartedAt: row.turn_started_at,
       serverTime: Date.now(),
       stake: STAKE_STARS,

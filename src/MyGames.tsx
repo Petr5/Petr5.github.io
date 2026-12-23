@@ -15,6 +15,7 @@ interface Game {
   current_turn: string;
   last_id: number;
   created_at?: string;
+  finished_at?: string | null;
   status: 'active' | 'finished';
   winner?: 'white' | 'black';
 }
@@ -248,7 +249,7 @@ const MyGames: React.FC<MyGamesProps> = ({ onBackToMain, onJoinGame }) => {
                       )}
                     </div>
                     <div className="text-sm text-gray-500">
-                      {formatDate(game.created_at)}
+                      {formatDate(game.finished_at || game.created_at)}
                     </div>
                   </div>
                   
