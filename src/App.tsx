@@ -27,6 +27,89 @@ const App: React.FC = () => {
     );
     const [showMyGames, setShowMyGames] = useState<boolean>(false);
     const [internalStars, setInternalStars] = useState<number | null>(null);
+    const [matchmaking, setMatchmaking] = useState(false);
+    const [matchmakingError, setMatchmakingError] = useState<string | null>(null);
+
+    const getApiBase = useCallback(() => {
+        let apiBase = (import.meta as any).env?.VITE_API_BASE?.trim();
+        if (!apiBase && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+            apiBase = 'http://localhost:3000';
+        }
+        return apiBase ? apiBase.replace(/\/$/, '') : '';
+    }, []);
+
+    const cancelMatchmaking = useCallback(async () => {
+        if (!user?.id) return;
+        const apiBase = getApiBase();
+        if (!apiBase) return;
+        try {
+            await fetch(`${apiBase}/api/matchmaking/cancel`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ userId: String(user.id), initData }),
+            });
+        } finally {
+            setMatchmaking(false);
+        }
+    }, [getApiBase, initData, user?.id]);
+
+    const handleStartMatchmaking = useCallback(async () => {
+        if (!user?.id) {
+            setMatchmakingError('Не удалось определить пользователя Telegram.');
+            return;
+        }
+        const apiBase = getApiBase();
+        if (!apiBase) {
+            setMatchmakingError('Сервер матчмейкинга недоступен.');
+            return;
+        }
+        setMatchmakingError(null);
+        setMatchmaking(true);
+        try {
+            const displayName = user.username ? `@${user.username}` : user.first_name;
+            const response = await fetch(`${apiBase}/api/matchmaking/enqueue`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    userId: String(user.id),
+                    displayName,
+                    initData,
+                }),
+            });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || 'Не удалось начать поиск');
+            if (data.matched && data.roomId) setRoomId(data.roomId);
+        } catch (error) {
+            setMatchmaking(false);
+            setMatchmakingError(error instanceof Error ? error.message : 'Не удалось начать поиск');
+        }
+    }, [getApiBase, initData, user]);
+
+    useEffect(() => {
+        if (!matchmaking || !user?.id) return;
+        const apiBase = getApiBase();
+        if (!apiBase) return;
+
+        const intervalId = window.setInterval(async () => {
+            try {
+                const response = await fetch(`${apiBase}/api/matchmaking/status`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ userId: String(user.id), initData }),
+                });
+                if (!response.ok) return;
+                const data = await response.json();
+                if (data.matched && data.roomId) {
+                    window.clearInterval(intervalId);
+                    setMatchmaking(false);
+                    setRoomId(data.roomId);
+                }
+            } catch (_error) {
+                // Следующая попытка опроса повторит запрос.
+            }
+        }, 1000);
+        return () => window.clearInterval(intervalId);
+    }, [matchmaking, getApiBase, initData, user?.id]);
 
     useEffect(() => {
         init();
@@ -186,6 +269,20 @@ const App: React.FC = () => {
 
             {/* Контейнер для кнопок: занимает всю доступную высоту и распределяет кнопки равномерно */}
             <div className="flex flex-col w-full flex-grow justify-between items-center">
+                <button
+                    onClick={matchmaking ? cancelMatchmaking : handleStartMatchmaking}
+                    disabled={!user}
+                    className="w-full flex-grow py-4 bg-emerald-700 hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60 text-white font-bold shadow-none text-lg"
+                >
+                    {matchmaking ? 'Отменить поиск' : 'Начать поиск'}
+                </button>
+                {matchmakingError && (
+                    <p className="w-full py-2 text-center text-sm text-red-700" role="alert">{matchmakingError}</p>
+                )}
+                {matchmaking && (
+                    <p className="w-full py-2 text-center text-sm text-emerald-800" role="status">Ищем соперника…</p>
+                )}
+                <div className="w-full h-px bg-gray-600 my-1"></div>
                 <button
                     onClick={handleInviteFriend}
                     className="w-full flex-grow py-4 bg-slate-800 hover:bg-slate-900 bg-opacity-40 text-white font-bold shadow-none text-lg"

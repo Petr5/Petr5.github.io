@@ -419,6 +419,8 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [opponentJoined, setOpponentJoined] = useState(false);
+  const [opponentName, setOpponentName] = useState<string>('Соперник');
+  const [matchedViaSearch, setMatchedViaSearch] = useState(false);
   const [matchStarted, setMatchStarted] = useState(false);
   const [positionReady, setPositionReady] = useState(false);
   const [positionError, setPositionError] = useState<string | null>(null);
@@ -441,6 +443,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   const selfColorRef = useRef<PlayerColor>('white');
   const lobbyRef = useRef<LobbyClient | null>(null);
   const selfIdRef = useRef<string | null>(null);
+  const matchedViaSearchRef = useRef(false);
   const [inviteUrl, setInviteUrl] = useState<string>('');
   const boardContainerRef = useRef<HTMLDivElement | null>(null);
   const applyRemoteMoveRef = useRef<((payload: MovePayload) => void) | null>(null);
@@ -459,6 +462,9 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     showBackButton,
     hideBackButton,
   } = telegram;
+  const selfName = telegram.user?.username
+    ? `@${telegram.user.username}`
+    : telegram.user?.first_name || 'Игрок';
 
   const refreshInternalBalance = useCallback(async () => {
     const userId = telegram.user?.id;
@@ -584,6 +590,13 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
       setMatchTimeMs(data.clock.matchTimeMs);
       setIncrementMs(data.clock.incrementMs);
       setOpponentJoined(data.clock.playersJoined ?? false);
+      setMatchedViaSearch(data.clock.matchedViaSearch ?? false);
+      matchedViaSearchRef.current = data.clock.matchedViaSearch ?? false;
+      if (data.clock.playerNames && telegram.user?.id) {
+        setOpponentName(selfColorRef.current === 'white'
+          ? data.clock.playerNames.black || 'Соперник'
+          : data.clock.playerNames.white || 'Соперник');
+      }
     }
 
     let curBoard: ChessPiece[][] = initialBoard.map(row => row.map(cell => ({ ...cell })));
@@ -801,6 +814,8 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     setOpponentJoined(false);
     setWinner(null);
     setMatchStarted(false);
+    setMatchedViaSearch(false);
+    matchedViaSearchRef.current = false;
     setServerClock(null);
     setPositionReady(false);
     setPositionError(null);
@@ -831,8 +846,9 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           initialEventId,
           initData: telegram.initData,
           events: {
-            onOpponentJoined: () => {
+            onOpponentJoined: (opponent) => {
               setOpponentJoined(true);
+              setOpponentName(opponent.displayName);
             },
             onSelfColor: (assignedColor) => {
               selfColorRef.current = assignedColor;
@@ -849,6 +865,14 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
               setPrizeAmount(clock.prize);
               setMatchTimeMs(clock.matchTimeMs);
               setIncrementMs(clock.incrementMs);
+              setMatchedViaSearch(clock.matchedViaSearch ?? false);
+              matchedViaSearchRef.current = clock.matchedViaSearch ?? false;
+              if (clock.matchedViaSearch) setInviteUrl('');
+              if (clock.playerNames) {
+                setOpponentName(selfColorRef.current === 'white'
+                  ? clock.playerNames.black || 'Соперник'
+                  : clock.playerNames.white || 'Соперник');
+              }
               if (clock.started) {
                 setMatchStarted(true);
                 setCurrentTurn(clock.currentTurn);
@@ -883,7 +907,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         const deepLink = botUsername
           ? `https://t.me/${botUsername}?startapp=${roomId}`
           : `${window.location.origin}?room=${roomId}`;
-        setInviteUrl(deepLink);
+        setInviteUrl(matchedViaSearchRef.current ? '' : deepLink);
         setPositionReady(true);
       } catch (error) {
         if (cancelled) return;
@@ -1495,8 +1519,8 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
             {telegram.user?.id && (
               <span className="ml-3 font-semibold">Внутренние звёзды: {internalStars}</span>
             )}
-            {opponentJoined && (
-              <p className="mt-2 font-semibold text-gray-900">Соперник присоединился. Выберите время партии и добавку до оплаты ставки.</p>
+            {opponentJoined && !matchStarted && !matchedViaSearch && (
+              <p className="mt-2 font-semibold text-gray-900">Соперник присоединился: {opponentName}. Выберите время партии и добавку до оплаты ставки.</p>
             )}
             {paymentPending && (
               <p className="mt-2" role="status" aria-live="polite">Подтверждаем оплату в Telegram…</p>
@@ -1592,11 +1616,11 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
       )}
       <div className="mb-3 flex w-full max-w-[800px] justify-between px-4 font-mono text-lg font-bold">
         <span className={matchStarted && currentTurn === 'white' ? 'text-emerald-700' : 'text-gray-700'}>
-          Белые {formatClock(remainingTime('white'))}
+          Белые {selfColor === 'white' ? selfName : opponentName} · {formatClock(remainingTime('white'))}
         </span>
         <span className="text-gray-600">Ставка {stakeAmount} · приз {Math.round(stakeAmount * 1.5)}</span>
         <span className={matchStarted && currentTurn === 'black' ? 'text-emerald-700' : 'text-gray-700'}>
-          Чёрные {formatClock(remainingTime('black'))}
+          Чёрные {selfColor === 'black' ? selfName : opponentName} · {formatClock(remainingTime('black'))}
         </span>
       </div>
       {positionError ? (

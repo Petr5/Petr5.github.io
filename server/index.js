@@ -97,6 +97,15 @@ async function initDb() {
       room_id VARCHAR(255),
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS match_queue (
+      user_id VARCHAR(255) PRIMARY KEY,
+      display_name VARCHAR(255) NOT NULL DEFAULT 'Player',
+      status VARCHAR(20) NOT NULL DEFAULT 'pending',
+      room_id VARCHAR(255),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      matched_at TIMESTAMP,
+      expires_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP + INTERVAL '10 minutes')
+    );
   `);
   
   // Добавляем поля к существующим таблицам, если их нет
@@ -495,6 +504,144 @@ app.post('/api/balance', async (req, res) => {
   } catch (error) {
     console.error('[GET /api/balance/:userId] Error:', error);
     res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+function normalizeDisplayName(displayName) {
+  const name = typeof displayName === 'string' ? displayName.trim().replace(/^@/, '') : '';
+  return name ? `@${name}`.slice(0, 255) : 'Player';
+}
+
+app.post('/api/matchmaking/enqueue', async (req, res) => {
+  const userId = String(req.body?.userId ?? '');
+  const displayName = normalizeDisplayName(req.body?.displayName);
+  if (!userId || !verifyTelegramUser(req.body?.initData, userId)) {
+    return res.status(401).json({ error: 'Invalid Telegram identity' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      "DELETE FROM match_queue WHERE expires_at < CURRENT_TIMESTAMP OR status = 'cancelled'"
+    );
+
+    const ownResult = await client.query(
+      'SELECT room_id, status FROM match_queue WHERE user_id = $1 FOR UPDATE',
+      [userId]
+    );
+    if (ownResult.rows[0]?.status === 'matched' && ownResult.rows[0].room_id) {
+      await client.query('COMMIT');
+      return res.json({ matched: true, roomId: ownResult.rows[0].room_id });
+    }
+
+    const waitingResult = await client.query(
+      `SELECT user_id, display_name FROM match_queue
+       WHERE status = 'pending' AND expires_at >= CURRENT_TIMESTAMP AND user_id <> $1
+       ORDER BY created_at ASC
+       LIMIT 1
+       FOR UPDATE`,
+      [userId]
+    );
+    const waiting = waitingResult.rows[0];
+
+    if (!waiting) {
+      await client.query(
+        `INSERT INTO match_queue (user_id, display_name, status, expires_at)
+         VALUES ($1, $2, 'pending', CURRENT_TIMESTAMP + INTERVAL '10 minutes')
+         ON CONFLICT (user_id) DO UPDATE SET
+           display_name = EXCLUDED.display_name,
+           status = 'pending',
+           room_id = NULL,
+           matched_at = NULL,
+           expires_at = EXCLUDED.expires_at`,
+        [userId, displayName]
+      );
+      await client.query('COMMIT');
+      return res.json({ matched: false });
+    }
+
+    const roomId = randomUUID().slice(0, 8);
+    await client.query(
+      `INSERT INTO rooms (id, events, last_id, current_turn, players, player_names, status)
+       VALUES ($1, '[]', 0, 'white', $2, $3, 'active')`,
+      [
+        roomId,
+        JSON.stringify({ white: waiting.user_id, black: userId }),
+        JSON.stringify({ white: waiting.display_name, black: displayName }),
+      ]
+    );
+    await client.query(
+      `UPDATE match_queue
+       SET status = 'matched', room_id = $1, matched_at = CURRENT_TIMESTAMP
+       WHERE user_id = $2`,
+      [roomId, waiting.user_id]
+    );
+    await client.query(
+      `INSERT INTO match_queue (user_id, display_name, status, room_id, matched_at, expires_at)
+       VALUES ($1, $2, 'matched', $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '10 minutes')
+       ON CONFLICT (user_id) DO UPDATE SET
+         display_name = EXCLUDED.display_name,
+         status = 'matched',
+         room_id = EXCLUDED.room_id,
+         matched_at = EXCLUDED.matched_at,
+         expires_at = EXCLUDED.expires_at`,
+      [userId, displayName, roomId]
+    );
+    await client.query('COMMIT');
+    return res.status(201).json({ matched: true, roomId, opponent: waiting.display_name });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('[POST /api/matchmaking/enqueue] Error:', error);
+    return res.status(500).json({ error: 'Could not enter matchmaking' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/matchmaking/status', async (req, res) => {
+  const userId = String(req.body?.userId ?? '');
+  if (!userId || !verifyTelegramUser(req.body?.initData, userId)) {
+    return res.status(401).json({ error: 'Invalid Telegram identity' });
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT q.room_id, q.status, r.player_names, r.players
+       FROM match_queue q
+       LEFT JOIN rooms r ON r.id = q.room_id
+       WHERE q.user_id = $1 AND q.expires_at >= CURRENT_TIMESTAMP`,
+      [userId]
+    );
+    const queue = result.rows[0];
+    if (!queue) return res.json({ matched: false, searching: false });
+    if (queue.status === 'matched' && queue.room_id) {
+      const names = ensureParsedJsonb(queue.player_names, {});
+      const players = ensureParsedJsonb(queue.players, {});
+      const opponentName = players.white === userId ? names.black : names.white;
+      return res.json({ matched: true, searching: false, roomId: queue.room_id, opponent: opponentName || 'Player' });
+    }
+    return res.json({ matched: false, searching: true });
+  } catch (error) {
+    console.error('[POST /api/matchmaking/status] Error:', error);
+    return res.status(500).json({ error: 'Could not read matchmaking status' });
+  }
+});
+
+app.post('/api/matchmaking/cancel', async (req, res) => {
+  const userId = String(req.body?.userId ?? '');
+  if (!userId || !verifyTelegramUser(req.body?.initData, userId)) {
+    return res.status(401).json({ error: 'Invalid Telegram identity' });
+  }
+  try {
+    await pool.query(
+      "DELETE FROM match_queue WHERE user_id = $1 AND status = 'pending'",
+      [userId]
+    );
+    return res.json({ cancelled: true });
+  } catch (error) {
+    console.error('[POST /api/matchmaking/cancel] Error:', error);
+    return res.status(500).json({ error: 'Could not cancel matchmaking' });
   }
 });
 
@@ -1028,6 +1175,10 @@ app.get('/rooms/:roomId/events', async (req, res) => {
       responseEvents = idx === -1 ? events : events.slice(idx + 1);
     }
 
+    const matchmakingResult = await client.query(
+      "SELECT 1 FROM match_queue WHERE room_id = $1 AND status = 'matched' LIMIT 1",
+      [roomId]
+    );
     const clock = {
       started: Boolean(row.started_at),
       status: row.status,
@@ -1042,6 +1193,8 @@ app.get('/rooms/:roomId/events', async (req, res) => {
       serverTime: Date.now(),
       stake: STAKE_STARS,
       prize: Math.round(STAKE_STARS * 1.5),
+      playerNames: ensureParsedJsonb(row.player_names, {}),
+      matchedViaSearch: matchmakingResult.rowCount > 0,
     };
     await client.query('COMMIT');
     return res.json({ events: responseEvents, clock });

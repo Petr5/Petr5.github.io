@@ -91,7 +91,10 @@ export class LobbyClient {
 
     if (message.type === 'presence') {
       if (message.payload.joined) {
-        this.state.opponent = { userId: message.senderId, displayName: 'Opponent' };
+        this.state.opponent = {
+          userId: message.senderId,
+          displayName: message.payload.displayName || 'Opponent',
+        };
         this.events.onOpponentJoined?.(this.state.opponent);
       } else {
         this.state.opponent = null;

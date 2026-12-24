@@ -34,6 +34,8 @@ export interface ServerClock {
   serverTime: number;
   stake: number;
   prize: number;
+  playerNames?: Record<string, string>;
+  matchedViaSearch?: boolean;
 }
 
 export interface Transport {
