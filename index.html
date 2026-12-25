@@ -5,6 +5,20 @@
     <link rel="icon" type="image/x-icon" href="/chess-logo.ico" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Chess Game</title>
+    <script>
+      (() => {
+        const telegramInitData = window.Telegram?.WebApp?.initData;
+        if (telegramInitData) return;
+
+        const botUsername = 'twa_chess_ton_bot';
+        const roomId = new URLSearchParams(window.location.search).get('room');
+        const telegramUrl = roomId
+          ? `https://t.me/${botUsername}?startapp=${encodeURIComponent(roomId)}`
+          : `https://t.me/${botUsername}`;
+
+        window.location.replace(telegramUrl);
+      })();
+    </script>
     <script type="module" crossorigin src="/assets/index-f9EiRg6Z.js"></script>
     <link rel="stylesheet" crossorigin href="/assets/index-c8PyVff4.css">
   </head>
