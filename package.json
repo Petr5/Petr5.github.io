@@ -26,6 +26,7 @@
     "@twa-dev/sdk": "^7.0.0",
     "@types/react": "^19.1.6",
     "@types/react-dom": "^19.1.5",
+    "chess.js": "^1.4.0",
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "react": "^19.1.0",

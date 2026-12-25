@@ -49,7 +49,10 @@
 ```
 VITE_API_BASE=http://localhost:3000
 VITE_TG_BOT_USERNAME=your_bot_username
+VITE_YM_COUNTER_ID=12345678
 ```
+
+`VITE_YM_COUNTER_ID` — ID счётчика из Яндекс.Метрики. Счётчик бесплатный; для рекламной атрибуции используйте ссылки с параметрами `utm_source`, `utm_medium` и `utm_campaign`, либо Telegram-ссылки с `start_param=ad_<campaign_name>`.
 
 ## Структура проекта
 
@@ -62,6 +65,8 @@ VITE_TG_BOT_USERNAME=your_bot_username
 - `GET /api/games/:userId` - Получить партии пользователя
 - `POST /rooms/:roomId/events` - Отправить событие в комнату
 - `GET /rooms/:roomId/events` - Получить события комнаты
+- `POST /api/analytics/identify` - Сохранить пользователя и источник рекламы
+- `POST /api/analytics/event` - Сохранить пользовательское событие
 
 ## База данных
 

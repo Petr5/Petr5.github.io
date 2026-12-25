@@ -5,6 +5,32 @@
     <link rel="icon" type="image/x-icon" href="/chess-logo.ico" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Chess Game</title>
+    <script>
+      (() => {
+        const params = new URLSearchParams(window.location.search);
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, '?'));
+        const isTelegramApp = Boolean(
+          window.Telegram?.WebApp?.initData
+          || params.has('tgWebAppData')
+          || params.has('tgWebAppVersion')
+          || params.has('tgWebAppPlatform')
+          || params.has('tgWebAppStartParam')
+          || hashParams.has('tgWebAppData')
+          || hashParams.has('tgWebAppVersion')
+          || hashParams.has('tgWebAppPlatform')
+          || hashParams.has('tgWebAppStartParam')
+        );
+        if (isTelegramApp) return;
+
+        const botUsername = 'twa_chess_ton_bot';
+        const roomId = new URLSearchParams(window.location.search).get('room');
+        const telegramUrl = roomId
+          ? `https://t.me/${botUsername}?startapp=${encodeURIComponent(roomId)}`
+          : `https://t.me/${botUsername}`;
+
+        window.location.replace(telegramUrl);
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -4,12 +4,15 @@ import { useTelegram } from './telegram/useTelegram';
 import './index.css';
 import ChessLobby from './ChessLobby';
 import MyGames from './MyGames';
+import ChessRules from './ChessRules';
+import { initYandexMetrika, identifyUser, trackAnalyticsEvent, reachGoal } from './analytics';
 
 const App: React.FC = () => {
     // Деструктурируем все необходимые свойства из useTelegram
     const {
         init,
         expand,
+        isInitialized,
         isTelegramApp,
         showMainButton,
         close,
@@ -29,6 +32,32 @@ const App: React.FC = () => {
     const [internalStars, setInternalStars] = useState<number | null>(null);
     const [matchmaking, setMatchmaking] = useState(false);
     const [matchmakingError, setMatchmakingError] = useState<string | null>(null);
+    const [rulesOpen, setRulesOpen] = useState(false);
+    const [showFirstLaunchRules, setShowFirstLaunchRules] = useState(false);
+
+    useEffect(() => {
+        if (isTelegramApp) {
+            try {
+                if (!localStorage.getItem('chess_rules_seen')) {
+                    setShowFirstLaunchRules(true);
+                }
+            } catch (_error) {
+                setShowFirstLaunchRules(true);
+            }
+        }
+    }, [isTelegramApp]);
+
+    const closeRules = useCallback(() => {
+        if (showFirstLaunchRules) {
+            try {
+                localStorage.setItem('chess_rules_seen', 'true');
+            } catch (_error) {
+                // Правила всё равно могут быть закрыты в текущей сессии.
+            }
+        }
+        setShowFirstLaunchRules(false);
+        setRulesOpen(false);
+    }, [showFirstLaunchRules]);
 
     const getApiBase = useCallback(() => {
         let apiBase = (import.meta as any).env?.VITE_API_BASE?.trim();
@@ -65,8 +94,15 @@ const App: React.FC = () => {
         }
         setMatchmakingError(null);
         setMatchmaking(true);
+        const apiBaseForAnalytics = apiBase;
         try {
             const displayName = user.username ? `@${user.username}` : user.first_name;
+            void trackAnalyticsEvent({
+                apiBase: apiBaseForAnalytics,
+                userId: String(user.id),
+                initData,
+                name: 'matchmaking_started',
+            });
             const response = await fetch(`${apiBase}/api/matchmaking/enqueue`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -114,7 +150,48 @@ const App: React.FC = () => {
     useEffect(() => {
         init();
         expand(); // Expand the app to full screen on load
+        initYandexMetrika();
+        reachGoal('app_open');
     }, [init, expand]);
+
+    useEffect(() => {
+        if (!isInitialized) return;
+        const params = new URLSearchParams(window.location.search);
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, '?'));
+        const hasTelegramLaunchParams = params.has('tgWebAppData')
+            || params.has('tgWebAppVersion')
+            || params.has('tgWebAppPlatform')
+            || params.has('tgWebAppStartParam')
+            || hashParams.has('tgWebAppData')
+            || hashParams.has('tgWebAppVersion')
+            || hashParams.has('tgWebAppPlatform')
+            || hashParams.has('tgWebAppStartParam');
+        if (isTelegramApp || hasTelegramLaunchParams) return;
+
+        const botUsername = ((import.meta as any).env?.VITE_TG_BOT_USERNAME as string | undefined)?.trim()
+            || 'twa_chess_ton_bot';
+        const room = new URLSearchParams(window.location.search).get('room');
+        const telegramUrl = room
+            ? `https://t.me/${botUsername}?startapp=${encodeURIComponent(room)}`
+            : `https://t.me/${botUsername}`;
+
+        window.location.replace(telegramUrl);
+    }, [isInitialized, isTelegramApp]);
+
+    useEffect(() => {
+        if (!user?.id) return;
+        const apiBase = (import.meta as any).env?.VITE_API_BASE?.trim()
+            || (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+                ? 'http://localhost:3000'
+                : '');
+        if (!apiBase) return;
+        void identifyUser({
+            apiBase,
+            userId: String(user.id),
+            initData,
+            startParam,
+        });
+    }, [user?.id, initData, startParam]);
 
     useEffect(() => {
         if (!user?.id || roomId || showMyGames) return;
@@ -175,7 +252,7 @@ const App: React.FC = () => {
         const urlRoom = new URLSearchParams(window.location.search).get('room');
         if (urlRoom) {
             setRoomId(urlRoom);
-        } else if (startParam) {
+        } else if (startParam && !startParam.startsWith('ad_')) {
             setRoomId(startParam);
         }
     }, [startParam]);
@@ -241,6 +318,13 @@ const App: React.FC = () => {
 
     return (
         <div className="flex flex-col h-screen w-screen justify-between items-center bg-gray-100 p-4 relative">
+            <button
+                type="button"
+                onClick={() => setRulesOpen(true)}
+                className="absolute left-4 top-4 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-semibold text-gray-700 shadow-sm"
+            >
+                ? Правила
+            </button>
             {user && ( // Отображаем иконку профиля, только если данные пользователя доступны
                 <div className="absolute top-4 right-4 flex items-center bg-gray-200 p-2 rounded-lg shadow-md">
                     {user.photo_url && (
@@ -298,6 +382,11 @@ const App: React.FC = () => {
                     Мои партии
                 </button>
             </div>
+            <ChessRules
+                open={rulesOpen || showFirstLaunchRules}
+                onboarding={showFirstLaunchRules}
+                onClose={closeRules}
+            />
             {/* Кнопка "Поделиться ссылкой" удалена */}
         </div>
     );

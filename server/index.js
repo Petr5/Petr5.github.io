@@ -106,6 +106,25 @@ async function initDb() {
       matched_at TIMESTAMP,
       expires_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP + INTERVAL '10 minutes')
     );
+    CREATE TABLE IF NOT EXISTS analytics_users (
+      user_id VARCHAR(255) PRIMARY KEY,
+      first_seen TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_seen TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      source VARCHAR(255) NOT NULL DEFAULT '',
+      medium VARCHAR(255) NOT NULL DEFAULT '',
+      campaign VARCHAR(255) NOT NULL DEFAULT '',
+      content VARCHAR(255) NOT NULL DEFAULT '',
+      term VARCHAR(255) NOT NULL DEFAULT '',
+      start_param VARCHAR(255) NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS analytics_events (
+      id BIGSERIAL PRIMARY KEY,
+      user_id VARCHAR(255) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      room_id VARCHAR(255),
+      params JSONB NOT NULL DEFAULT '{}',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
   `);
   
   // Добавляем поля к существующим таблицам, если их нет
@@ -183,6 +202,77 @@ function verifyTelegramUser(initData, expectedUserId) {
     return false;
   }
 }
+
+function normalizeAnalyticsText(value, maxLength = 255) {
+  return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
+}
+
+app.post('/api/analytics/identify', async (req, res) => {
+  const userId = String(req.body?.userId ?? '');
+  if (!userId || !verifyTelegramUser(req.body?.initData, userId)) {
+    return res.status(401).json({ error: 'Invalid Telegram identity' });
+  }
+
+  const attribution = {
+    source: normalizeAnalyticsText(req.body?.source),
+    medium: normalizeAnalyticsText(req.body?.medium),
+    campaign: normalizeAnalyticsText(req.body?.campaign),
+    content: normalizeAnalyticsText(req.body?.content),
+    term: normalizeAnalyticsText(req.body?.term),
+    startParam: normalizeAnalyticsText(req.body?.startParam),
+  };
+
+  try {
+    const existing = await pool.query(
+      'SELECT user_id FROM analytics_users WHERE user_id = $1',
+      [userId]
+    );
+    const isNew = existing.rows.length === 0;
+    await pool.query(
+      `INSERT INTO analytics_users
+       (user_id, first_seen, last_seen, source, medium, campaign, content, term, start_param)
+       VALUES ($1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (user_id) DO UPDATE SET
+          last_seen = CURRENT_TIMESTAMP,
+          source = CASE WHEN analytics_users.source = '' THEN EXCLUDED.source ELSE analytics_users.source END,
+          medium = CASE WHEN analytics_users.medium = '' THEN EXCLUDED.medium ELSE analytics_users.medium END,
+          campaign = CASE WHEN analytics_users.campaign = '' THEN EXCLUDED.campaign ELSE analytics_users.campaign END,
+          content = CASE WHEN analytics_users.content = '' THEN EXCLUDED.content ELSE analytics_users.content END,
+          term = CASE WHEN analytics_users.term = '' THEN EXCLUDED.term ELSE analytics_users.term END,
+          start_param = CASE WHEN analytics_users.start_param = '' THEN EXCLUDED.start_param ELSE analytics_users.start_param END`,
+      [userId, attribution.source, attribution.medium, attribution.campaign,
+        attribution.content, attribution.term, attribution.startParam]
+    );
+    return res.json({ identified: true, isNew });
+  } catch (error) {
+    console.error('[POST /api/analytics/identify] Error:', error);
+    return res.status(500).json({ error: 'Could not save analytics attribution' });
+  }
+});
+
+app.post('/api/analytics/event', async (req, res) => {
+  const userId = String(req.body?.userId ?? '');
+  const name = normalizeAnalyticsText(req.body?.name, 255);
+  const roomId = normalizeAnalyticsText(req.body?.roomId, 255);
+  if (!userId || !name || !verifyTelegramUser(req.body?.initData, userId)) {
+    return res.status(400).json({ error: 'Invalid analytics event' });
+  }
+
+  const params = req.body?.params && typeof req.body.params === 'object'
+    ? req.body.params
+    : {};
+  try {
+    await pool.query(
+      `INSERT INTO analytics_events (user_id, name, room_id, params)
+       VALUES ($1, $2, NULLIF($3, ''), $4::jsonb)`,
+      [userId, name, roomId, JSON.stringify(params)]
+    );
+    return res.status(201).json({ recorded: true });
+  } catch (error) {
+    console.error('[POST /api/analytics/event] Error:', error);
+    return res.status(500).json({ error: 'Could not record analytics event' });
+  }
+});
 
 async function configureTelegramWebhook() {
   if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_WEBHOOK_SECRET) return;
@@ -523,16 +613,31 @@ app.post('/api/matchmaking/enqueue', async (req, res) => {
   try {
     await client.query('BEGIN');
     await client.query(
-      "DELETE FROM match_queue WHERE expires_at < CURRENT_TIMESTAMP OR status = 'cancelled'"
+      `DELETE FROM match_queue
+       WHERE expires_at < CURRENT_TIMESTAMP
+          OR status = 'cancelled'
+          OR (status = 'matched' AND (
+            NOT EXISTS (SELECT 1 FROM rooms r WHERE r.id = match_queue.room_id)
+            OR EXISTS (SELECT 1 FROM rooms r WHERE r.id = match_queue.room_id AND r.status = 'finished')
+          ))`
     );
 
     const ownResult = await client.query(
-      'SELECT room_id, status FROM match_queue WHERE user_id = $1 FOR UPDATE',
+      `SELECT q.room_id, q.status, r.status AS room_status
+       FROM match_queue q
+       LEFT JOIN rooms r ON r.id = q.room_id
+       WHERE q.user_id = $1
+       FOR UPDATE OF q`,
       [userId]
     );
-    if (ownResult.rows[0]?.status === 'matched' && ownResult.rows[0].room_id) {
+    if (ownResult.rows[0]?.status === 'matched'
+      && ownResult.rows[0].room_id
+      && ownResult.rows[0].room_status === 'active') {
       await client.query('COMMIT');
       return res.json({ matched: true, roomId: ownResult.rows[0].room_id });
+    }
+    if (ownResult.rows[0]?.status === 'matched') {
+      await client.query('DELETE FROM match_queue WHERE user_id = $1', [userId]);
     }
 
     const waitingResult = await client.query(
@@ -607,7 +712,7 @@ app.post('/api/matchmaking/status', async (req, res) => {
 
   try {
     const result = await pool.query(
-      `SELECT q.room_id, q.status, r.player_names, r.players
+      `SELECT q.room_id, q.status, r.status AS room_status, r.player_names, r.players
        FROM match_queue q
        LEFT JOIN rooms r ON r.id = q.room_id
        WHERE q.user_id = $1 AND q.expires_at >= CURRENT_TIMESTAMP`,
@@ -615,11 +720,14 @@ app.post('/api/matchmaking/status', async (req, res) => {
     );
     const queue = result.rows[0];
     if (!queue) return res.json({ matched: false, searching: false });
-    if (queue.status === 'matched' && queue.room_id) {
+    if (queue.status === 'matched' && queue.room_id && queue.room_status === 'active') {
       const names = ensureParsedJsonb(queue.player_names, {});
       const players = ensureParsedJsonb(queue.players, {});
       const opponentName = players.white === userId ? names.black : names.white;
       return res.json({ matched: true, searching: false, roomId: queue.room_id, opponent: opponentName || 'Player' });
+    }
+    if (queue.status === 'matched') {
+      await pool.query('DELETE FROM match_queue WHERE user_id = $1', [userId]);
     }
     return res.json({ matched: false, searching: true });
   } catch (error) {
@@ -1045,6 +1153,7 @@ app.post('/rooms/:roomId/events', async (req, res) => {
                finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP), ${clockColumn} = 0 WHERE id = $3`,
             [JSON.stringify(events), row.last_id, roomId]
           );
+          await client.query('DELETE FROM match_queue WHERE room_id = $1', [roomId]);
           await client.query('COMMIT');
           return res.json({ id: eventId, timeout: true, winner });
         }
@@ -1107,6 +1216,9 @@ app.post('/rooms/:roomId/events', async (req, res) => {
           [JSON.stringify(events), row.last_id, nextTurn, game.fen(), updates.white_time_ms,
             updates.black_time_ms, winner ? 'finished' : 'active', roomId]
         );
+        if (winner) {
+          await client.query('DELETE FROM match_queue WHERE room_id = $1', [roomId]);
+        }
         await client.query('COMMIT');
         return res.status(201).json({ id: eventId, fen: game.fen(), currentTurn: nextTurn, winner });
       } catch (error) {
@@ -1162,6 +1274,7 @@ app.get('/rooms/:roomId/events', async (req, res) => {
              finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP), ${clockColumn} = 0 WHERE id = $3`,
           [JSON.stringify(events), row.last_id, roomId]
         );
+        await client.query('DELETE FROM match_queue WHERE room_id = $1', [roomId]);
         row[clockColumn] = 0;
         row.status = 'finished';
       }

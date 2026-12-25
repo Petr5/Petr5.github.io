@@ -65,7 +65,7 @@ export class RestTransport implements Transport {
           lastEventId = evt.id;
           if (this.onMessageHandler) this.onMessageHandler(evt.message);
         }
-        await new Promise((resolve) => setTimeout(resolve, 750));
+        await new Promise((resolve) => setTimeout(resolve, 250));
       } catch (_err) {
         await new Promise(r => setTimeout(r, 1000));
       }

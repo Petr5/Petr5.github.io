@@ -1,8 +1,11 @@
 import * as React from 'react';
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { Chess, Square } from 'chess.js';
 import './index.css';
 import { useTelegram } from './telegram';
 import { LobbyClient, MovePayload, PlayerColor, ServerClock } from './net';
+import { trackAnalyticsEvent } from './analytics';
+import ChessRules from './ChessRules';
 
 interface ChessPiece {
   piece: string | null;
@@ -102,6 +105,65 @@ function boardFromFen(fen: string): { board: ChessPiece[][]; currentTurn: Player
   }
 
   return { board, currentTurn: activeColor === 'w' ? 'white' : 'black' };
+}
+
+function boardToFen(board: ChessPiece[][], currentTurn: PlayerColor): string {
+  const pieceSymbols: Record<string, string> = {
+    pawn: 'p',
+    knight: 'n',
+    bishop: 'b',
+    rook: 'r',
+    queen: 'q',
+    king: 'k',
+  };
+
+  const ranks = board.map((row) => {
+    let fenRank = '';
+    let emptyCount = 0;
+    for (const cell of row) {
+      if (!cell.piece || !cell.color) {
+        emptyCount += 1;
+        continue;
+      }
+      if (emptyCount > 0) {
+        fenRank += String(emptyCount);
+        emptyCount = 0;
+      }
+      const symbol = pieceSymbols[cell.piece];
+      fenRank += cell.color === 'white' ? symbol.toUpperCase() : symbol;
+    }
+    if (emptyCount > 0) fenRank += String(emptyCount);
+    return fenRank;
+  });
+
+  const whiteKing = board[7][4];
+  const blackKing = board[0][4];
+  const castling: string[] = [];
+  if (whiteKing?.piece === 'king' && whiteKing.color === 'white' && !whiteKing.hasMoved) {
+    if (board[7][7]?.piece === 'rook' && board[7][7].color === 'white' && !board[7][7].hasMoved) castling.push('K');
+    if (board[7][0]?.piece === 'rook' && board[7][0].color === 'white' && !board[7][0].hasMoved) castling.push('Q');
+  }
+  if (blackKing?.piece === 'king' && blackKing.color === 'black' && !blackKing.hasMoved) {
+    if (board[0][7]?.piece === 'rook' && board[0][7].color === 'black' && !board[0][7].hasMoved) castling.push('k');
+    if (board[0][0]?.piece === 'rook' && board[0][0].color === 'black' && !board[0][0].hasMoved) castling.push('q');
+  }
+
+  return `${ranks.join('/')} ${currentTurn === 'white' ? 'w' : 'b'} ${castling.join('') || '-'} - 0 1`;
+}
+
+function isValidChessMove(
+  board: ChessPiece[][],
+  currentTurn: PlayerColor,
+  fromRow: number,
+  fromCol: number,
+  toRow: number,
+  toCol: number
+): boolean {
+  const from = `${String.fromCharCode(97 + fromCol)}${8 - fromRow}` as Square;
+  const to = `${String.fromCharCode(97 + toCol)}${8 - toRow}` as Square;
+  const game = new Chess(boardToFen(board, currentTurn));
+
+  return game.moves({ square: from, verbose: true }).some(move => move.to === to);
 }
 
 // Добавляем функцию isPathClear
@@ -365,34 +427,6 @@ function getCheckingPieces(kingColor: "white" | "black", board: ChessPiece[][]):
   return attackingPieces;
 }
 
-// Добавляем функцию для проверки, может ли ход блокировать шах
-function canBlockCheck(
-  fromRow: number,
-  fromCol: number,
-  toRow: number,
-  toCol: number,
-  attackingPiece: { row: number; col: number },
-  kingPos: { row: number; col: number },
-  board: ChessPiece[][]
-): boolean {
-  // Создаем временную копию доски для проверки
-  const tempBoard = board.map(row => [...row]);
-  
-  // Делаем ход на временной доске
-  tempBoard[toRow][toCol] = tempBoard[fromRow][fromCol];
-  tempBoard[fromRow][fromCol] = { piece: null, color: null };
-
-  // Проверяем, остается ли король под шахом после этого хода
-  return !isValidMove(
-    board[attackingPiece.row][attackingPiece.col].piece!,
-    attackingPiece.row,
-    attackingPiece.col,
-    kingPos.row,
-    kingPos.col,
-    board[attackingPiece.row][attackingPiece.col].color!,
-    tempBoard
-  );
-}
 interface ChessLobbyProps {
   roomId: string;
   onBackToMain: () => void; 
@@ -436,6 +470,20 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     toCol: number;
     color: 'white' | 'black';
   } | null>(null);
+  const [rulesOnboarding, setRulesOnboarding] = useState(() => {
+    try {
+      return !localStorage.getItem('chess_rules_seen');
+    } catch (_error) {
+      return true;
+    }
+  });
+  const [rulesOpen, setRulesOpen] = useState(() => {
+    try {
+      return !localStorage.getItem('chess_rules_seen');
+    } catch (_error) {
+      return true;
+    }
+  });
 
   // Сетевое взаимодействие
   // const [roomId, setRoomId] = useState<string>('');
@@ -444,6 +492,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   const lobbyRef = useRef<LobbyClient | null>(null);
   const selfIdRef = useRef<string | null>(null);
   const matchedViaSearchRef = useRef(false);
+  const pendingLocalMoveRef = useRef(false);
   const [inviteUrl, setInviteUrl] = useState<string>('');
   const boardContainerRef = useRef<HTMLDivElement | null>(null);
   const applyRemoteMoveRef = useRef<((payload: MovePayload) => void) | null>(null);
@@ -721,6 +770,13 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
       if (typeof data.matchTimeMs === 'number') setMatchTimeMs(data.matchTimeMs);
       if (typeof data.incrementMs === 'number') setIncrementMs(data.incrementMs);
       setMatchStarted(true);
+      void trackAnalyticsEvent({
+        apiBase,
+        userId: String(telegram.user.id),
+        initData: telegram.initData,
+        name: 'match_started',
+        roomId,
+      });
       await refreshInternalBalance();
     } catch (error) {
       console.error('Не удалось начать матч:', error);
@@ -741,6 +797,14 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         if (!response.ok) throw new Error(result.error || `Payment status failed: ${response.status}`);
         if (result.confirmed) {
           setInternalStars(result.balance);
+          void trackAnalyticsEvent({
+            apiBase,
+            userId: String(telegram.user?.id),
+            initData: telegram.initData,
+            name: 'payment_confirmed',
+            roomId,
+            params: { payload },
+          });
           await startMatch();
           return;
         }
@@ -875,8 +939,10 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
               }
               if (clock.started) {
                 setMatchStarted(true);
-                setCurrentTurn(clock.currentTurn);
-                if (clock.positionFen) {
+                if (!pendingLocalMoveRef.current) {
+                  setCurrentTurn(clock.currentTurn);
+                }
+                if (clock.positionFen && !pendingLocalMoveRef.current) {
                   try {
                     const restored = boardFromFen(clock.positionFen);
                     setBoard(restored.board.map(row => row.map(cell => ({ ...cell }))));
@@ -896,9 +962,17 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
               setEndReason(reason);
               setPrizeAmount(prize);
               void refreshInternalBalance();
-              if (winningColor === selfColorRef.current && telegram.isTelegramApp) {
-                telegram.showAlert(`Вы победили! Начислено ${prize} внутренних звёзд.`);
-              }
+              void trackAnalyticsEvent({
+                apiBase: (import.meta as any).env?.VITE_API_BASE?.trim()
+                  || (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+                    ? 'http://localhost:3000'
+                    : ''),
+                userId: String(telegram.user?.id),
+                initData: telegram.initData,
+                name: 'game_finished',
+                roomId,
+                params: { winner: winningColor, reason, prize },
+              });
             },
           },
         });
@@ -969,89 +1043,59 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     return true; // Не нашлось ходов, спасающих от шаха
   }, [board]);
 
-  const showPossibleMoves = useCallback((row: number, col: number, piece: string, color: 'white' | 'black') => {
+  const showPossibleMoves = useCallback((row: number, col: number, _piece: string, color: 'white' | 'black') => {
     const moves: {row: number; col: number; type: 'move' | 'attack'}[] = [];
-    const kingPos = getKingPosition(color, board);
-    if (!kingPos) return;
-
-    // Получаем позицию вражеского короля для проверки
-    const enemyKingPos = getKingPosition(color === 'white' ? 'black' : 'white', board);
-    if (!enemyKingPos) return;
-
-    // Проверяем, находится ли король под шахом
-    const checkingPieces = getCheckingPieces(color, board);
-    const isInCheck = checkingPieces.length > 0;
-
-    // Если шах и это не король
-    if (isInCheck && piece !== 'king') {
-      // При двойном шахе может ходить только король
-      if (checkingPieces.length > 1) {
-        setPossibleMoves([]);
-        return;
-      }
-
-      // При одиночном шахе можно:
-      // 1. Взять атакующую фигуру
-      // 2. Блокировать линию атаки
-      const attackingPiece = checkingPieces[0];
-
-      for (let i = 0; i < 8; i++) {
-        for (let j = 0; j < 8; j++) {
-          // Пропускаем текущую позицию фигуры
-          if (i === row && j === col) continue;
-
-          // Проверяем базовую возможность хода
-          if (isValidMove(piece, row, col, i, j, color, board)) {
-            // Проверяем, является ли это взятием атакующей фигуры
-            if (i === attackingPiece.row && j === attackingPiece.col) {
-              moves.push({ row: i, col: j, type: 'attack' });
-            }
-            // Или проверяем, может ли этот ход блокировать шах
-            else if (canBlockCheck(row, col, i, j, attackingPiece, kingPos, board)) {
-              const targetCell = board[i][j];
-              if (targetCell.piece && targetCell.color !== color) {
-                moves.push({ row: i, col: j, type: 'attack' });
-              } else if (!targetCell.piece) {
-                moves.push({ row: i, col: j, type: 'move' });
-              }
-            }
-          }
-        }
-      }
+    if (board[row][col].color !== color) {
+      setPossibleMoves(moves);
+      return;
     }
-    // Если это ход королем или нет шаха
-    else {
-      // Проверяем каждую клетку на доске
-      for (let i = 0; i < 8; i++) {
-        for (let j = 0; j < 8; j++) {
-          // Пропускаем текущую позицию фигуры
-          if (i === row && j === col) continue;
 
-          // Если это король, проверяем, не находится ли клетка рядом с вражеским королем
-          if (piece === 'king') {
-            const deltaRow = Math.abs(i - enemyKingPos.row);
-            const deltaCol = Math.abs(j - enemyKingPos.col);
-            if (deltaRow <= 1 && deltaCol <= 1) continue;
-          }
-
-          // Проверяем, является ли ход допустимым
-          if (isValidMove(piece, row, col, i, j, color, board)) {
-            const targetCell = board[i][j];
-            if (targetCell.piece && targetCell.color !== color) {
-              moves.push({ row: i, col: j, type: 'attack' });
-            } else if (!targetCell.piece) {
-              moves.push({ row: i, col: j, type: 'move' });
-            }
-          }
-        }
-      }
+    const game = new Chess(boardToFen(board, color));
+    const from = `${String.fromCharCode(97 + col)}${8 - row}` as Square;
+    for (const move of game.moves({ square: from, verbose: true })) {
+      const toCol = move.to.charCodeAt(0) - 97;
+      const toRow = 8 - Number(move.to[1]);
+      moves.push({
+        row: toRow,
+        col: toCol,
+        type: move.captured ? 'attack' : 'move',
+      });
     }
 
     setPossibleMoves(moves);
-  }, [board]);
+  }, [board, currentTurn]);
 
   const clearPossibleMoves = useCallback(() => {
     setPossibleMoves([]);
+  }, []);
+
+  const settleLocalMove = useCallback((
+    request: Promise<unknown> | undefined,
+    previousBoard: ChessPiece[][],
+    previousTurn: PlayerColor
+  ) => {
+    if (!request) {
+      pendingLocalMoveRef.current = false;
+      return;
+    }
+
+    pendingLocalMoveRef.current = true;
+    void request.then((result) => {
+      if (typeof result === 'object' && result && 'fen' in result && typeof result.fen === 'string') {
+        try {
+          const restored = boardFromFen(result.fen);
+          setBoard(restored.board.map(row => row.map(cell => ({ ...cell }))));
+          setCurrentTurn(restored.currentTurn);
+        } catch (error) {
+          console.error('Не удалось применить подтверждённую позицию хода:', error);
+        }
+      }
+    }).catch(() => {
+      setBoard(previousBoard.map(row => row.map(cell => ({ ...cell }))));
+      setCurrentTurn(previousTurn);
+    }).finally(() => {
+      pendingLocalMoveRef.current = false;
+    });
   }, []);
 
   const handlePromote = useCallback((newPiece: 'queen' | 'rook' | 'bishop' | 'knight') => {
@@ -1061,6 +1105,9 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     const promotedBoard = board.map(r => [...r]);
     promotedBoard[toRow][toCol] = { piece: newPiece, color };
     setBoard(promotedBoard);
+    const previousBoard = board.map(row => row.map(cell => ({ ...cell })));
+    previousBoard[fromRow][fromCol] = { piece: 'pawn', color };
+    previousBoard[toRow][toCol] = { piece: null, color: null };
 
     const nextTurn = color === 'white' ? 'black' : 'white';
     setCurrentTurn(nextTurn);
@@ -1069,19 +1116,20 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     }
 
     // Отправляем информацию о превращении с корректными координатами хода
-    lobbyRef.current?.sendMove({
+    const moveRequest = lobbyRef.current?.sendMove({
       fromRow,
       fromCol,
       toRow,
       toCol,
       promotion: newPiece,
     });
+    settleLocalMove(moveRequest, previousBoard, color);
 
     setPromotion(null);
-  }, [promotion, board, isCheckmate, handleWin]);
+  }, [promotion, board, isCheckmate, handleWin, settleLocalMove]);
 
   const handleMouseDown = useCallback((e: React.MouseEvent<HTMLImageElement>, row: number, col: number) => {
-    if (!matchStarted || winner || promotion) return;
+    if (pendingLocalMoveRef.current || !matchStarted || winner || promotion) return;
     const piece = board[row][col];
     if (!piece.piece || piece.color !== currentTurn || piece.color !== selfColor) return;
     
@@ -1120,7 +1168,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   }, [board, currentTurn, selfColor, matchStarted, winner, promotion, showPossibleMoves]);
 
   const handleMouseUp = useCallback((e: React.MouseEvent<HTMLImageElement>) => {
-    if (!selectedPiece || !selectedPiece.element) return;
+    if (pendingLocalMoveRef.current || !selectedPiece || !selectedPiece.element) return;
 
     clearPossibleMoves();
 
@@ -1140,14 +1188,13 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
       const newCol = parseInt(cell.getAttribute('data-col') || '');
       
       if (!isNaN(newRow) && !isNaN(newCol)) {
-        if (isValidMove(
-          board[selectedPiece.row][selectedPiece.col].piece!,
+        if (isValidChessMove(
+          board,
+          currentTurn,
           selectedPiece.row,
           selectedPiece.col,
           newRow,
-          newCol,
-          currentTurn,
-          board
+          newCol
         )) {
           // Обновление доски
           const newBoard = board.map(row => row.map(cell => ({ ...cell })));
@@ -1192,18 +1239,21 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           }
 
           // Отправляем ход сопернику
-          lobbyRef.current?.sendMove({
+          const previousBoard = board.map(row => row.map(cell => ({ ...cell })));
+          const previousTurn = currentTurn;
+          const moveRequest = lobbyRef.current?.sendMove({
             fromRow: selectedPiece.row,
             fromCol: selectedPiece.col,
             toRow: newRow,
             toCol: newCol,
           });
+          settleLocalMove(moveRequest, previousBoard, previousTurn);
         }
       }
     }
     
     setSelectedPiece(null);
-  }, [selectedPiece, board, currentTurn, isCheckmate, clearPossibleMoves]);
+  }, [selectedPiece, board, currentTurn, isCheckmate, clearPossibleMoves, settleLocalMove]);
 
   // Добавляем обработчик для глобального mouse move
   useEffect(() => {
@@ -1230,7 +1280,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   }, [selectedPiece, handleMouseUp]);
 
   const handleTouchStart = useCallback((e: React.TouchEvent<HTMLImageElement>, row: number, col: number) => {
-    if (!matchStarted || winner || promotion) return;
+    if (pendingLocalMoveRef.current || !matchStarted || winner || promotion) return;
     const piece = board[row][col];
     if (!piece.piece || piece.color !== currentTurn || piece.color !== selfColor) return;
     
@@ -1282,7 +1332,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
 
   const handleTouchEnd = useCallback((e: React.TouchEvent<HTMLImageElement>) => {
     e.preventDefault();
-    if (!selectedPiece || !selectedPiece.element) return;
+    if (pendingLocalMoveRef.current || !selectedPiece || !selectedPiece.element) return;
 
     clearPossibleMoves();
 
@@ -1303,14 +1353,13 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
       const newCol = parseInt(cell.getAttribute('data-col') || '');
       
       if (!isNaN(newRow) && !isNaN(newCol)) {
-        if (isValidMove(
-          board[selectedPiece.row][selectedPiece.col].piece!,
+        if (isValidChessMove(
+          board,
+          currentTurn,
           selectedPiece.row,
           selectedPiece.col,
           newRow,
-          newCol,
-          currentTurn,
-          board
+          newCol
         )) {
           // Обновление доски
           const newBoard = board.map(row => row.map(cell => ({ ...cell })));
@@ -1355,18 +1404,21 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           }
 
           // Отправляем ход сопернику
-          lobbyRef.current?.sendMove({
+          const previousBoard = board.map(row => row.map(cell => ({ ...cell })));
+          const previousTurn = currentTurn;
+          const moveRequest = lobbyRef.current?.sendMove({
             fromRow: selectedPiece.row,
             fromCol: selectedPiece.col,
             toRow: newRow,
             toCol: newCol,
           });
+          settleLocalMove(moveRequest, previousBoard, previousTurn);
         }
       }
     }
     
     setSelectedPiece(null);
-  }, [selectedPiece, board, currentTurn, isCheckmate, clearPossibleMoves]);
+  }, [selectedPiece, board, currentTurn, isCheckmate, clearPossibleMoves, settleLocalMove]);
 
   // Рокировка (перестановка ладьи при ходе короля на 2 клетки)
   function handleCastling(fromRow: number, fromCol: number, toRow: number, toCol: number) {
@@ -1387,7 +1439,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     const mover = board[fromRow][fromCol];
     if (!mover.piece) return;
     const color = mover.color as 'white' | 'black';
-    if (!isValidMove(mover.piece, fromRow, fromCol, toRow, toCol, color, board)) return;
+    if (!isValidChessMove(board, color, fromRow, fromCol, toRow, toCol)) return;
 
     const newBoard = board.map(row => row.map(cell => ({ ...cell })));
     newBoard[toRow][toCol] = newBoard[fromRow][fromCol];
@@ -1459,7 +1511,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           <div 
             className={`absolute ${
               possibleMove.type === 'attack' 
-                ? 'w-full h-full rounded-full border-[3px] border-gray-500 opacity-50' 
+                ? 'w-full h-full rounded-full border-[4.5px] border-gray-500 opacity-50'
                 : 'w-3 h-3 md:w-4 md:h-4 lg:w-5 lg:h-5 rounded-full bg-gray-500 opacity-50'
             }`}
             style={{
@@ -1498,6 +1550,18 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     });
   }, []);
 
+  const closeRules = useCallback(() => {
+    if (rulesOnboarding) {
+      try {
+        localStorage.setItem('chess_rules_seen', 'true');
+      } catch (_error) {
+        // Закрытие правил не должно мешать игре.
+      }
+    }
+    setRulesOnboarding(false);
+    setRulesOpen(false);
+  }, [rulesOnboarding]);
+
   return (
     <div className="flex flex-col justify-center items-center min-h-screen w-screen bg-gray-200 overflow-hidden">
       <div className="w-full max-w-[800px] p-3 text-center">
@@ -1515,10 +1579,32 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         )}
         {roomId && (
           <div className="mb-3 text-sm text-gray-700 break-words">
-            Комната: <span className="font-mono">{roomId}</span>
-            {telegram.user?.id && (
-              <span className="ml-3 font-semibold">Внутренние звёзды: {internalStars}</span>
-            )}
+            <div className="mx-auto flex max-w-[800px] items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white/95 px-3 py-2 shadow-sm">
+              <div className="min-w-0 text-left">
+                <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-400">Комната</div>
+                <div className="max-w-[220px] truncate font-mono text-sm font-bold text-slate-800" title={roomId}>
+                  {roomId}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {telegram.user?.id && (
+                  <div className="flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-1.5 font-bold text-amber-800">
+                    <span aria-hidden="true">★</span>
+                    <span>{internalStars}</span>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRulesOnboarding(false);
+                    setRulesOpen(true);
+                  }}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-sm font-bold text-slate-700 transition hover:border-slate-300 hover:bg-slate-100"
+                >
+                  Правила
+                </button>
+              </div>
+            </div>
             {opponentJoined && !matchStarted && !matchedViaSearch && (
               <p className="mt-2 font-semibold text-gray-900">Соперник присоединился: {opponentName}. Выберите время партии и добавку до оплаты ставки.</p>
             )}
@@ -1590,20 +1676,31 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         )}
       </div>
       {winner && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-white p-8 rounded-lg shadow-lg text-center relative">
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="game-result-title"
+            className="relative w-full max-w-sm rounded-2xl bg-white px-5 py-6 text-center shadow-2xl sm:p-8"
+          >
             <button
+              type="button"
+              aria-label="Закрыть"
               className="absolute top-2 right-2 text-gray-500 hover:text-gray-700 text-2xl font-bold"
               onClick={() => setWinner(null)}
             >
               &times;
             </button>
-            <h2 className="text-3xl font-bold mb-4">
+            <h2 id="game-result-title" className="mb-3 pr-6 text-2xl font-black text-slate-900 sm:text-3xl">
               {winner === 'white' ? 'Белые' : 'Черные'} победили!
             </h2>
-            <p className="text-xl mb-4">{endReason === 'timeout' ? 'Время соперника истекло.' : 'Мат!'}</p>
+            <p className="mb-4 rounded-xl bg-slate-100 px-3 py-2 text-base font-bold text-slate-700 sm:text-xl">
+              {endReason === 'timeout' ? 'Время соперника истекло.' : 'Мат!'}
+            </p>
             {winner === selfColor && (
-              <p className="mb-4">Начислено {prizeAmount} внутренних звёзд. Баланс: {internalStars}</p>
+              <p className="mb-4 text-sm font-semibold text-slate-700 sm:text-base">
+                Начислено {prizeAmount} внутренних звёзд. Баланс: {internalStars}
+              </p>
             )}
             <button
               className="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded"
@@ -1614,14 +1711,47 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           </div>
         </div>
       )}
-      <div className="mb-3 flex w-full max-w-[800px] justify-between px-4 font-mono text-lg font-bold">
-        <span className={matchStarted && currentTurn === 'white' ? 'text-emerald-700' : 'text-gray-700'}>
-          Белые {selfColor === 'white' ? selfName : opponentName} · {formatClock(remainingTime('white'))}
-        </span>
-        <span className="text-gray-600">Ставка {stakeAmount} · приз {Math.round(stakeAmount * 1.5)}</span>
-        <span className={matchStarted && currentTurn === 'black' ? 'text-emerald-700' : 'text-gray-700'}>
-          Чёрные {selfColor === 'black' ? selfName : opponentName} · {formatClock(remainingTime('black'))}
-        </span>
+      <ChessRules open={rulesOpen} onboarding={rulesOnboarding} onClose={closeRules} />
+      <div className="mb-3 grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)_88px_minmax(0,1fr)] items-stretch gap-2 px-2 font-mono sm:grid-cols-[minmax(0,1fr)_120px_minmax(0,1fr)] sm:gap-3 sm:px-4">
+        <div
+          className={`min-w-0 rounded-xl border px-2 py-2 text-left shadow-sm transition-colors sm:px-3 ${
+            matchStarted && currentTurn === 'white'
+              ? 'border-emerald-300 bg-emerald-50'
+              : 'border-slate-200 bg-white/90'
+          }`}
+        >
+          <div className="truncate text-[11px] font-bold uppercase tracking-wide text-slate-500">Белые</div>
+          <div className="mt-0.5 truncate text-xs font-bold text-slate-800 sm:text-sm" title={selfColor === 'white' ? selfName : opponentName}>
+            {selfColor === 'white' ? selfName : opponentName}
+          </div>
+          <div className={`mt-1 text-lg font-black leading-none sm:text-xl ${matchStarted && currentTurn === 'white' ? 'text-emerald-700' : 'text-slate-700'}`}>
+            {formatClock(remainingTime('white'))}
+          </div>
+        </div>
+
+        <div className="flex min-w-0 flex-col justify-center rounded-xl border border-slate-200 bg-slate-50 px-1.5 py-2 text-center shadow-sm sm:px-2">
+          <span className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Ставка</span>
+          <span className="mt-0.5 text-sm font-black text-slate-800">{stakeAmount} ★</span>
+          <div className="my-1 h-px bg-slate-200" />
+          <span className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Приз</span>
+          <span className="text-sm font-black text-emerald-700">{Math.round(stakeAmount * 1.5)} ★</span>
+        </div>
+
+        <div
+          className={`min-w-0 rounded-xl border px-2 py-2 text-right shadow-sm transition-colors sm:px-3 ${
+            matchStarted && currentTurn === 'black'
+              ? 'border-emerald-300 bg-emerald-50'
+              : 'border-slate-200 bg-white/90'
+          }`}
+        >
+          <div className="truncate text-[11px] font-bold uppercase tracking-wide text-slate-500">Чёрные</div>
+          <div className="mt-0.5 truncate text-xs font-bold text-slate-800 sm:text-sm" title={selfColor === 'black' ? selfName : opponentName}>
+            {selfColor === 'black' ? selfName : opponentName}
+          </div>
+          <div className={`mt-1 text-lg font-black leading-none sm:text-xl ${matchStarted && currentTurn === 'black' ? 'text-emerald-700' : 'text-slate-700'}`}>
+            {formatClock(remainingTime('black'))}
+          </div>
+        </div>
       </div>
       {positionError ? (
         <div className="p-6 text-center text-red-700" role="alert">

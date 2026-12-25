@@ -119,15 +119,16 @@ export class LobbyClient {
     }
   }
 
-  sendMove(payload: MovePayload): void {
+  sendMove(payload: MovePayload): Promise<unknown> {
     const message: NetMessage = {
       type: 'move',
       roomId: this.state.roomId,
       senderId: this.state.self.userId,
       payload,
     };
-    void Promise.resolve(this.transport.send(message)).catch((error) => {
+    return Promise.resolve(this.transport.send(message)).catch((error) => {
       console.error('Failed to send chess move:', error);
+      throw error;
     });
   }
 
