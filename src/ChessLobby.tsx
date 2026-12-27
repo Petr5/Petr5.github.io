@@ -435,6 +435,12 @@ interface ChessLobbyProps {
 
 const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   const [board, setBoard] = useState<ChessPiece[][]>(initialBoard);
+  const [lastMove, setLastMove] = useState<{
+    fromRow: number;
+    fromCol: number;
+    toRow: number;
+    toCol: number;
+  } | null>(null);
   const [selectedPiece, setSelectedPiece] = useState<{
     row: number;
     col: number;
@@ -453,6 +459,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [opponentJoined, setOpponentJoined] = useState(false);
+  const [opponentDisconnected, setOpponentDisconnected] = useState(false);
   const [opponentName, setOpponentName] = useState<string>('Соперник');
   const [matchedViaSearch, setMatchedViaSearch] = useState(false);
   const [matchStarted, setMatchStarted] = useState(false);
@@ -491,6 +498,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   const selfColorRef = useRef<PlayerColor>('white');
   const lobbyRef = useRef<LobbyClient | null>(null);
   const selfIdRef = useRef<string | null>(null);
+  const opponentDisconnectedRef = useRef(false);
   const matchedViaSearchRef = useRef(false);
   const pendingLocalMoveRef = useRef(false);
   const [inviteUrl, setInviteUrl] = useState<string>('');
@@ -660,6 +668,14 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
     let restoredPrize = 15;
     for (const evt of data.events) {
       const msg = evt.message;
+      if (msg.type === 'move' && msg.payload) {
+        const { fromRow, fromCol, toRow, toCol } = msg.payload;
+        if (typeof fromRow === 'number' && typeof fromCol === 'number'
+          && typeof toRow === 'number' && typeof toCol === 'number'
+          && [fromRow, fromCol, toRow, toCol].every((value) => Number.isInteger(value) && value >= 0 && value <= 7)) {
+          setLastMove({ fromRow, fromCol, toRow, toCol });
+        }
+      }
       if (msg.type === 'move' && !data.clock?.positionFen && msg.payload) {
         const { fromRow, fromCol, toRow, toCol, promotion } = msg.payload;
         if (typeof fromRow !== 'number' || typeof fromCol !== 'number'
@@ -876,6 +892,8 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
   useEffect(() => {
     if (!telegram.isInitialized || !roomId) return;
     setOpponentJoined(false);
+    setOpponentDisconnected(false);
+    opponentDisconnectedRef.current = false;
     setWinner(null);
     setMatchStarted(false);
     setMatchedViaSearch(false);
@@ -911,8 +929,15 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
           initData: telegram.initData,
           events: {
             onOpponentJoined: (opponent) => {
+              opponentDisconnectedRef.current = false;
+              setOpponentDisconnected(false);
               setOpponentJoined(true);
               setOpponentName(opponent.displayName);
+            },
+            onOpponentLeft: () => {
+              opponentDisconnectedRef.current = true;
+              setOpponentDisconnected(true);
+              setOpponentJoined(false);
             },
             onSelfColor: (assignedColor) => {
               selfColorRef.current = assignedColor;
@@ -924,7 +949,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
             onClock: (clock) => {
               setServerClock(clock);
               setClockReceivedAt(performance.now());
-              setOpponentJoined(clock.playersJoined ?? false);
+              setOpponentJoined((clock.playersJoined ?? false) && !opponentDisconnectedRef.current);
               setStakeAmount(clock.stake);
               setPrizeAmount(clock.prize);
               setMatchTimeMs(clock.matchTimeMs);
@@ -1104,6 +1129,7 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
 
     const promotedBoard = board.map(r => [...r]);
     promotedBoard[toRow][toCol] = { piece: newPiece, color };
+    setLastMove({ fromRow, fromCol, toRow, toCol });
     setBoard(promotedBoard);
     const previousBoard = board.map(row => row.map(cell => ({ ...cell })));
     previousBoard[fromRow][fromCol] = { piece: 'pawn', color };
@@ -1479,6 +1505,10 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
 
   const renderCell = (piece: ChessPiece, row: number, col: number) => {
     const isDark = (row + col) % 2 === 1;
+    const isLastMove = lastMove && (
+      (lastMove.fromRow === row && lastMove.fromCol === col)
+      || (lastMove.toRow === row && lastMove.toCol === col)
+    );
     const possibleMove = possibleMoves.find(move => move.row === row && move.col === col);
     // Определяем буквенные и числовые обозначения
     const files = ['A','B','C','D','E','F','G','H'];
@@ -1493,6 +1523,17 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         data-row={row}
         data-col={col}
       >
+        {isLastMove && (
+          <div
+            className="pointer-events-none absolute inset-0 z-10 ring-2 ring-inset"
+            style={{
+              backgroundColor: '#F5D48A',
+              opacity: 0.68,
+              boxShadow: 'inset 0 0 0 2px rgba(211, 166, 74, 0.8)',
+            }}
+            aria-hidden="true"
+          />
+        )}
         {/* Цифровые метки (ряды) - в верхнем левом углу */}
         {(selfColor === 'white' && col === 0) || (selfColor === 'black' && col === 7) ? (
           <span className="absolute top-0 left-1 text-gray-700 text-xs md:text-sm font-semibold pointer-events-none select-none">
@@ -1716,15 +1757,27 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         <div
           className={`min-w-0 rounded-xl border px-2 py-2 text-left shadow-sm transition-colors sm:px-3 ${
             matchStarted && currentTurn === 'white'
-              ? 'border-emerald-300 bg-emerald-50'
+              ? 'border-emerald-500 bg-emerald-100 ring-2 ring-emerald-300/80 shadow-md'
               : 'border-slate-200 bg-white/90'
           }`}
         >
           <div className="truncate text-[11px] font-bold uppercase tracking-wide text-slate-500">Белые</div>
-          <div className="mt-0.5 truncate text-xs font-bold text-slate-800 sm:text-sm" title={selfColor === 'white' ? selfName : opponentName}>
-            {selfColor === 'white' ? selfName : opponentName}
-          </div>
-          <div className={`mt-1 text-lg font-black leading-none sm:text-xl ${matchStarted && currentTurn === 'white' ? 'text-emerald-700' : 'text-slate-700'}`}>
+          {selfColor === 'white' ? (
+            <div className="mt-0.5 truncate text-xs font-bold text-slate-800 sm:text-sm" title={selfName}>
+              {selfName}
+            </div>
+          ) : (
+            <div className="mt-0.5 min-w-0" title={opponentName}>
+              <div className="truncate text-xs font-bold text-slate-800 sm:text-sm">{opponentName}</div>
+              {opponentDisconnected && (
+                <div className="mt-1 inline-flex items-center gap-1 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wide text-amber-800" role="status" aria-label="Соперник вылетел">
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+                  Вылетел
+                </div>
+              )}
+            </div>
+          )}
+          <div className={`mt-1 inline-block rounded-md px-1.5 py-0.5 text-lg font-black leading-none sm:text-xl ${matchStarted && currentTurn === 'white' ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-700'}`}>
             {formatClock(remainingTime('white'))}
           </div>
         </div>
@@ -1740,15 +1793,27 @@ const ChessLobby: React.FC<ChessLobbyProps> = ({ roomId, onBackToMain }) => {
         <div
           className={`min-w-0 rounded-xl border px-2 py-2 text-right shadow-sm transition-colors sm:px-3 ${
             matchStarted && currentTurn === 'black'
-              ? 'border-emerald-300 bg-emerald-50'
+              ? 'border-emerald-500 bg-emerald-100 ring-2 ring-emerald-300/80 shadow-md'
               : 'border-slate-200 bg-white/90'
           }`}
         >
           <div className="truncate text-[11px] font-bold uppercase tracking-wide text-slate-500">Чёрные</div>
-          <div className="mt-0.5 truncate text-xs font-bold text-slate-800 sm:text-sm" title={selfColor === 'black' ? selfName : opponentName}>
-            {selfColor === 'black' ? selfName : opponentName}
-          </div>
-          <div className={`mt-1 text-lg font-black leading-none sm:text-xl ${matchStarted && currentTurn === 'black' ? 'text-emerald-700' : 'text-slate-700'}`}>
+          {selfColor === 'black' ? (
+            <div className="mt-0.5 truncate text-xs font-bold text-slate-800 sm:text-sm" title={selfName}>
+              {selfName}
+            </div>
+          ) : (
+            <div className="mt-0.5 min-w-0" title={opponentName}>
+              <div className="truncate text-xs font-bold text-slate-800 sm:text-sm">{opponentName}</div>
+              {opponentDisconnected && (
+                <div className="mt-1 inline-flex items-center gap-1 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wide text-amber-800" role="status" aria-label="Соперник вылетел">
+                  Вылетел
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+                </div>
+              )}
+            </div>
+          )}
+          <div className={`mt-1 inline-block rounded-md px-1.5 py-0.5 text-lg font-black leading-none sm:text-xl ${matchStarted && currentTurn === 'black' ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-700'}`}>
             {formatClock(remainingTime('black'))}
           </div>
         </div>
